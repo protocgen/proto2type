@@ -28,26 +28,144 @@ type resolvedJSONSchemaConfig struct {
 }
 
 type jsContext struct {
-	cfg             resolvedJSONSchemaConfig
-	msgsByName      map[string]*DomainMessage
-	enumsByName     map[string]*DomainEnum
-	extMsgsByName   map[string]*DomainMessage
-	extEnumsByName  map[string]*DomainEnum
-	rootMessageName string
+	cfg              resolvedJSONSchemaConfig
+	msgsByFullName   map[string]*DomainMessage
+	enumsByFullName  map[string]*DomainEnum
+	defKeyByFullName map[string]string
+	fullNameByDefKey map[string]string
+	rootFullName     string
 }
 
-func (c *jsContext) lookupMessage(name string) *DomainMessage {
-	if dm := c.msgsByName[name]; dm != nil {
-		return dm
+func newJSContext(
+	localMsgs []*DomainMessage,
+	localEnums []*DomainEnum,
+	extMsgs map[string]*DomainMessage,
+	extEnums map[string]*DomainEnum,
+	rootMsg *DomainMessage,
+	cfg resolvedJSONSchemaConfig,
+) *jsContext {
+	msgsByFull := make(map[string]*DomainMessage, len(localMsgs)+len(extMsgs))
+	enumsByFull := make(map[string]*DomainEnum, len(localEnums)+len(extEnums))
+	shortCounts := make(map[string]int, len(localMsgs)+len(localEnums)+len(extMsgs)+len(extEnums))
+
+	for _, m := range localMsgs {
+		if m.Skip {
+			continue
+		}
+		msgsByFull[m.FullName] = m
+		shortCounts[m.Name]++
 	}
-	return c.extMsgsByName[name]
+	for _, e := range localEnums {
+		enumsByFull[e.FullName] = e
+		shortCounts[e.Name]++
+	}
+
+	extMsgKeys := make([]string, 0, len(extMsgs))
+	for fullName, m := range extMsgs {
+		if m == nil || m.Skip {
+			continue
+		}
+		if _, exists := msgsByFull[fullName]; exists {
+			continue
+		}
+		msgsByFull[fullName] = m
+		shortCounts[m.Name]++
+		extMsgKeys = append(extMsgKeys, fullName)
+	}
+	sort.Strings(extMsgKeys)
+
+	extEnumKeys := make([]string, 0, len(extEnums))
+	for fullName, e := range extEnums {
+		if e == nil {
+			continue
+		}
+		if _, exists := enumsByFull[fullName]; exists {
+			continue
+		}
+		enumsByFull[fullName] = e
+		shortCounts[e.Name]++
+		extEnumKeys = append(extEnumKeys, fullName)
+	}
+	sort.Strings(extEnumKeys)
+
+	defKeyByFull := make(map[string]string, len(msgsByFull)+len(enumsByFull))
+	fullNameByDefKey := make(map[string]string, len(msgsByFull)+len(enumsByFull))
+	usedDefKeys := make(map[string]bool, len(msgsByFull)+len(enumsByFull))
+
+	assignLocalKey := func(fullName, shortName string) {
+		key := shortName
+		if usedDefKeys[key] {
+			key = fullName
+		}
+		usedDefKeys[key] = true
+		defKeyByFull[fullName] = key
+		fullNameByDefKey[key] = fullName
+	}
+
+	for _, m := range localMsgs {
+		if m.Skip {
+			continue
+		}
+		assignLocalKey(m.FullName, m.Name)
+	}
+	for _, e := range localEnums {
+		assignLocalKey(e.FullName, e.Name)
+	}
+
+	assignImportedKey := func(fullName, shortName string) {
+		key := shortName
+		if shortCounts[shortName] > 1 || usedDefKeys[key] {
+			key = fullName
+		}
+		usedDefKeys[key] = true
+		defKeyByFull[fullName] = key
+		fullNameByDefKey[key] = fullName
+	}
+
+	for _, fullName := range extMsgKeys {
+		assignImportedKey(fullName, msgsByFull[fullName].Name)
+	}
+	for _, fullName := range extEnumKeys {
+		assignImportedKey(fullName, enumsByFull[fullName].Name)
+	}
+
+	rootFullName := ""
+	if rootMsg != nil {
+		rootFullName = rootMsg.FullName
+	}
+
+	return &jsContext{
+		cfg:              cfg,
+		msgsByFullName:   msgsByFull,
+		enumsByFullName:  enumsByFull,
+		defKeyByFullName: defKeyByFull,
+		fullNameByDefKey: fullNameByDefKey,
+		rootFullName:     rootFullName,
+	}
 }
 
-func (c *jsContext) lookupEnum(name string) *DomainEnum {
-	if de := c.enumsByName[name]; de != nil {
-		return de
+func (c *jsContext) defKeyForFullName(fullName string) string {
+	return c.defKeyByFullName[fullName]
+}
+
+func (c *jsContext) lookupMessageByDefKey(defKey string) *DomainMessage {
+	fullName, ok := c.fullNameByDefKey[defKey]
+	if !ok {
+		return nil
 	}
-	return c.extEnumsByName[name]
+	return c.msgsByFullName[fullName]
+}
+
+func (c *jsContext) lookupEnumByDefKey(defKey string) *DomainEnum {
+	fullName, ok := c.fullNameByDefKey[defKey]
+	if !ok {
+		return nil
+	}
+	return c.enumsByFullName[fullName]
+}
+
+func (c *jsContext) lookupEnumByFullName(fullName string) *DomainEnum {
+	return c.enumsByFullName[fullName]
 }
 
 func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
@@ -129,13 +247,13 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 		}
 	}
 
-	allMsgs, msgsByName, enumsByName := indexDomainFile(ir)
+	localMsgs, localEnums := indexDomainFile(ir)
 	extMsgs, extEnums := indexImportedFiles(gen, file, opts)
 
 	cfg := resolveJSONSchemaConfig(opts)
 
 	if opts.JSONSchemaRootMessage != "" {
-		rootMsg := findJSONSchemaRootMessage(allMsgs, opts.JSONSchemaRootMessage)
+		rootMsg := findJSONSchemaRootMessage(localMsgs, opts.JSONSchemaRootMessage)
 		if rootMsg == nil {
 			return fmt.Errorf("proto2type: jsonschema_root_message %q not found in %s", opts.JSONSchemaRootMessage, file.Desc.Path())
 		}
@@ -143,7 +261,7 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 		if err != nil {
 			return err
 		}
-		doc, err := buildRootMessageSchema(ir.SourcePath, rootMsg, msgsByName, enumsByName, extMsgs, extEnums, cfg)
+		doc, err := buildRootMessageSchema(ir.SourcePath, rootMsg, localMsgs, localEnums, extMsgs, extEnums, cfg)
 		if err != nil {
 			return err
 		}
@@ -156,7 +274,7 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 			if err != nil {
 				return err
 			}
-			doc, err := buildRootMessageSchema(ir.SourcePath, m, msgsByName, enumsByName, extMsgs, extEnums, cfg)
+			doc, err := buildRootMessageSchema(ir.SourcePath, m, localMsgs, localEnums, extMsgs, extEnums, cfg)
 			if err != nil {
 				return err
 			}
@@ -172,7 +290,7 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 		return err
 	}
 	if len(topLevelMsgs) == 1 {
-		doc, err := buildRootMessageSchema(ir.SourcePath, topLevelMsgs[0], msgsByName, enumsByName, extMsgs, extEnums, cfg)
+		doc, err := buildRootMessageSchema(ir.SourcePath, topLevelMsgs[0], localMsgs, localEnums, extMsgs, extEnums, cfg)
 		if err != nil {
 			return err
 		}
@@ -183,30 +301,26 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 		return fmt.Errorf("proto2type: jsonschema_preset=openai-strict requires an object root; specify jsonschema_root_message or jsonschema_per_message=true for %s", file.Desc.Path())
 	}
 
-	doc, err := buildBundleSchema(ir, allMsgs, enumsByName, msgsByName, extMsgs, extEnums, cfg)
+	doc, err := buildBundleSchema(ir, localMsgs, localEnums, extMsgs, extEnums, cfg)
 	if err != nil {
 		return err
 	}
 	return emitJSONSchemaFile(gen, outFile, doc)
 }
 
-func indexDomainFile(ir *DomainFile) ([]*DomainMessage, map[string]*DomainMessage, map[string]*DomainEnum) {
-	allMsgs := flattenMessages(ir.Messages)
-	msgsByName := make(map[string]*DomainMessage, len(allMsgs))
-	enumsByName := make(map[string]*DomainEnum, len(ir.Enums))
-	for _, e := range ir.Enums {
-		enumsByName[e.Name] = e
-	}
-	for _, m := range allMsgs {
+func indexDomainFile(ir *DomainFile) ([]*DomainMessage, []*DomainEnum) {
+	flattened := flattenMessages(ir.Messages)
+	localMsgs := make([]*DomainMessage, 0, len(flattened))
+	localEnums := make([]*DomainEnum, 0, len(ir.Enums))
+	localEnums = append(localEnums, ir.Enums...)
+	for _, m := range flattened {
 		if m.Skip {
 			continue
 		}
-		msgsByName[m.Name] = m
-		for _, ne := range m.NestedEnums {
-			enumsByName[ne.Name] = ne
-		}
+		localMsgs = append(localMsgs, m)
+		localEnums = append(localEnums, m.NestedEnums...)
 	}
-	return allMsgs, msgsByName, enumsByName
+	return localMsgs, localEnums
 }
 
 func isWellKnownOrAnnotationProto(p string) bool {
@@ -244,15 +358,15 @@ func indexImportedFiles(gen *protogen.Plugin, root *protogen.File, opts *Options
 			}
 			impIR, err := BuildDomainFile(impFile, opts)
 			if err == nil {
-				_, mMap, eMap := indexDomainFile(impIR)
-				for k, v := range mMap {
-					if _, exists := extMsgs[k]; !exists {
-						extMsgs[k] = v
+				mList, eList := indexDomainFile(impIR)
+				for _, m := range mList {
+					if _, exists := extMsgs[m.FullName]; !exists {
+						extMsgs[m.FullName] = m
 					}
 				}
-				for k, v := range eMap {
-					if _, exists := extEnums[k]; !exists {
-						extEnums[k] = v
+				for _, e := range eList {
+					if _, exists := extEnums[e.FullName]; !exists {
+						extEnums[e.FullName] = e
 					}
 				}
 			}
@@ -311,20 +425,13 @@ func emitJSONSchemaFile(gen *protogen.Plugin, outFile string, doc map[string]any
 func buildRootMessageSchema(
 	sourcePath string,
 	rootMsg *DomainMessage,
-	msgsByName map[string]*DomainMessage,
-	enumsByName map[string]*DomainEnum,
+	localMsgs []*DomainMessage,
+	localEnums []*DomainEnum,
 	extMsgs map[string]*DomainMessage,
 	extEnums map[string]*DomainEnum,
 	cfg resolvedJSONSchemaConfig,
 ) (map[string]any, error) {
-	ctx := &jsContext{
-		cfg:             cfg,
-		msgsByName:      msgsByName,
-		enumsByName:     enumsByName,
-		extMsgsByName:   extMsgs,
-		extEnumsByName:  extEnums,
-		rootMessageName: rootMsg.Name,
-	}
+	ctx := newJSContext(localMsgs, localEnums, extMsgs, extEnums, rootMsg, cfg)
 
 	doc, err := buildMessageObjectSchema(rootMsg, ctx)
 	if err != nil {
@@ -339,7 +446,7 @@ func buildRootMessageSchema(
 	}
 
 	defs := make(map[string]any)
-	processed := map[string]bool{rootMsg.Name: true}
+	processed := map[string]bool{}
 	if err := resolveTransitiveDefs(sourcePath, doc, defs, processed, ctx); err != nil {
 		return nil, err
 	}
@@ -351,20 +458,13 @@ func buildRootMessageSchema(
 
 func buildBundleSchema(
 	ir *DomainFile,
-	allMsgs []*DomainMessage,
-	enumsByName map[string]*DomainEnum,
-	msgsByName map[string]*DomainMessage,
+	localMsgs []*DomainMessage,
+	localEnums []*DomainEnum,
 	extMsgs map[string]*DomainMessage,
 	extEnums map[string]*DomainEnum,
 	cfg resolvedJSONSchemaConfig,
 ) (map[string]any, error) {
-	ctx := &jsContext{
-		cfg:            cfg,
-		msgsByName:     msgsByName,
-		enumsByName:    enumsByName,
-		extMsgsByName:  extMsgs,
-		extEnumsByName: extEnums,
-	}
+	ctx := newJSContext(localMsgs, localEnums, extMsgs, extEnums, nil, cfg)
 
 	doc := make(map[string]any, 3)
 	if cfg.emitSchemaURI {
@@ -372,22 +472,24 @@ func buildBundleSchema(
 	}
 	doc["title"] = ir.SourcePath
 
-	defs := make(map[string]any, len(allMsgs)+len(enumsByName))
-	processed := make(map[string]bool, len(allMsgs)+len(enumsByName))
-	for _, m := range allMsgs {
+	defs := make(map[string]any, len(localMsgs)+len(localEnums))
+	processed := make(map[string]bool, len(localMsgs)+len(localEnums))
+	for _, m := range localMsgs {
 		if m.Skip {
 			continue
 		}
-		processed[m.Name] = true
+		defKey := ctx.defKeyForFullName(m.FullName)
+		processed[defKey] = true
 		obj, err := buildMessageObjectSchema(m, ctx)
 		if err != nil {
 			return nil, err
 		}
-		defs[m.Name] = obj
+		defs[defKey] = obj
 	}
-	for name, e := range enumsByName {
-		processed[name] = true
-		defs[name] = buildEnumSchema(e, cfg)
+	for _, e := range localEnums {
+		defKey := ctx.defKeyForFullName(e.FullName)
+		processed[defKey] = true
+		defs[defKey] = buildEnumSchema(e, cfg)
 	}
 	if err := resolveTransitiveDefs(ir.SourcePath, doc, defs, processed, ctx); err != nil {
 		return nil, err
@@ -422,19 +524,19 @@ func resolveTransitiveDefs(
 			return nil
 		}
 		sort.Strings(pending)
-		for _, name := range pending {
-			processed[name] = true
-			if dm := ctx.lookupMessage(name); dm != nil {
+		for _, defKey := range pending {
+			processed[defKey] = true
+			if dm := ctx.lookupMessageByDefKey(defKey); dm != nil {
 				obj, err := buildMessageObjectSchema(dm, ctx)
 				if err != nil {
 					return err
 				}
-				defs[name] = obj
+				defs[defKey] = obj
 				collectDefRefs(obj, pendingMap)
-			} else if de := ctx.lookupEnum(name); de != nil {
-				defs[name] = buildEnumSchema(de, ctx.cfg)
+			} else if de := ctx.lookupEnumByDefKey(defKey); de != nil {
+				defs[defKey] = buildEnumSchema(de, ctx.cfg)
 			} else {
-				return fmt.Errorf("proto2type: unresolved JSON Schema reference %q in %s", name, sourcePath)
+				return fmt.Errorf("proto2type: unresolved JSON Schema reference %q in %s", defKey, sourcePath)
 			}
 		}
 	}

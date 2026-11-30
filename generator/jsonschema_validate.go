@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 
@@ -43,7 +44,7 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 	}
 
 	if f.Kind == FieldKindEnum && len(vc.In) > 0 {
-		applyJSONSchemaEnumInConstraint(schema, f.EnumTypeName, vc.In, ctx)
+		applyJSONSchemaEnumInConstraint(schema, fieldEnumFullName(f), vc.In, ctx)
 		return
 	}
 
@@ -107,8 +108,8 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 	}
 }
 
-func applyJSONSchemaEnumInConstraint(schema map[string]any, enumTypeName string, inIDs []string, ctx *jsContext) {
-	de := ctx.lookupEnum(enumTypeName)
+func applyJSONSchemaEnumInConstraint(schema map[string]any, enumFullName string, inIDs []string, ctx *jsContext) {
+	de := ctx.lookupEnumByFullName(enumFullName)
 	if de == nil {
 		return
 	}
@@ -183,26 +184,19 @@ func applyJSONSchemaNumericConstraints(schema map[string]any, f *DomainField, vc
 		isGt     bool
 		lowerKey string
 		lowerVal any
-		lowerF   float64
 	)
 	if vc.Gt != nil {
 		if v, ok := parseNum(*vc.Gt); ok {
-			if fVal, err := strconv.ParseFloat(*vc.Gt, 64); err == nil {
-				hasLower = true
-				isGt = true
-				lowerKey = "exclusiveMinimum"
-				lowerVal = v
-				lowerF = fVal
-			}
+			hasLower = true
+			isGt = true
+			lowerKey = "exclusiveMinimum"
+			lowerVal = v
 		}
 	} else if vc.Gte != nil {
 		if v, ok := parseNum(*vc.Gte); ok {
-			if fVal, err := strconv.ParseFloat(*vc.Gte, 64); err == nil {
-				hasLower = true
-				lowerKey = "minimum"
-				lowerVal = v
-				lowerF = fVal
-			}
+			hasLower = true
+			lowerKey = "minimum"
+			lowerVal = v
 		}
 	}
 
@@ -211,30 +205,27 @@ func applyJSONSchemaNumericConstraints(schema map[string]any, f *DomainField, vc
 		isLt     bool
 		upperKey string
 		upperVal any
-		upperF   float64
 	)
 	if vc.Lt != nil {
 		if v, ok := parseNum(*vc.Lt); ok {
-			if fVal, err := strconv.ParseFloat(*vc.Lt, 64); err == nil {
-				hasUpper = true
-				isLt = true
-				upperKey = "exclusiveMaximum"
-				upperVal = v
-				upperF = fVal
-			}
+			hasUpper = true
+			isLt = true
+			upperKey = "exclusiveMaximum"
+			upperVal = v
 		}
 	} else if vc.Lte != nil {
 		if v, ok := parseNum(*vc.Lte); ok {
-			if fVal, err := strconv.ParseFloat(*vc.Lte, 64); err == nil {
-				hasUpper = true
-				upperKey = "maximum"
-				upperVal = v
-				upperF = fVal
-			}
+			hasUpper = true
+			upperKey = "maximum"
+			upperVal = v
 		}
 	}
 
-	isReversed := hasLower && hasUpper && (lowerF > upperF || (lowerF == upperF && (isGt || isLt)))
+	cmpBounds := 0
+	if hasLower && hasUpper {
+		cmpBounds = compareNumericBounds(lowerVal, upperVal)
+	}
+	isReversed := hasLower && hasUpper && (cmpBounds > 0 || (cmpBounds == 0 && (isGt || isLt)))
 	if isReversed {
 		baseType, hasType := schema["type"]
 		delete(schema, "type")
@@ -268,5 +259,21 @@ func applyJSONSchemaNumericConstraints(schema map[string]any, f *DomainField, vc
 		if len(vals) > 0 {
 			schema["enum"] = vals
 		}
+	}
+}
+
+func compareNumericBounds(a, b any) int {
+	switch av := a.(type) {
+	case int64:
+		bv := b.(int64)
+		return cmp.Compare(av, bv)
+	case uint64:
+		bv := b.(uint64)
+		return cmp.Compare(av, bv)
+	case float64:
+		bv := b.(float64)
+		return cmp.Compare(av, bv)
+	default:
+		return 0
 	}
 }

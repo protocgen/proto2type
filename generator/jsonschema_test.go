@@ -8,7 +8,9 @@ import (
 	validate "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	"google.golang.org/genproto/googleapis/api/annotations"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	descriptorpb "google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	proto2typepb "github.com/protocgen/proto2type/proto/proto2type"
 )
@@ -204,18 +206,117 @@ func TestJSONSchema_OpenAIStrict_RootMessage(t *testing.T) {
 		assertOpenAIStrictInvariants(t, doc)
 	})
 
-	t.Run("rejects bundle and unsupported map/Struct/oneof shapes", func(t *testing.T) {
+	t.Run("rejects ambiguous multi-message bundle", func(t *testing.T) {
+		g := newPlugin(t, fds, []string{"user.proto"})
+		err := NewRunner().Generate(g, &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict"})
+		if err == nil {
+			t.Fatal("expected error for multi-message bundle without root, got nil")
+		}
+		if !strings.Contains(err.Error(), "jsonschema_root_message") {
+			t.Errorf("error = %q, want mention of jsonschema_root_message", err.Error())
+		}
+	})
+
+	t.Run("rejects unsupported strict shapes individually", func(t *testing.T) {
+		hasAny := false
+		for _, f := range fds.File {
+			if f.GetName() == "google/protobuf/any.proto" {
+				hasAny = true
+				break
+			}
+		}
+		extraFiles := []*descriptorpb.FileDescriptorProto{}
+		if !hasAny {
+			extraFiles = append(extraFiles, protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto))
+		}
+		strictProto := &descriptorpb.FileDescriptorProto{
+			Name:    proto.String("strict_unsupported.proto"),
+			Package: proto.String("strict.v1"),
+			Syntax:  proto.String("proto3"),
+			Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/strict/v1;strictv1")},
+			Dependency: []string{
+				"google/protobuf/struct.proto",
+				"google/protobuf/any.proto",
+			},
+			MessageType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("MapOnly"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:     proto.String("attrs"),
+							Number:   proto.Int32(1),
+							Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+							Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+							TypeName: proto.String(".strict.v1.MapOnly.AttrsEntry"),
+						},
+					},
+					NestedType: []*descriptorpb.DescriptorProto{
+						{
+							Name:    proto.String("AttrsEntry"),
+							Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+							Field: []*descriptorpb.FieldDescriptorProto{
+								{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+								{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+							},
+						},
+					},
+				},
+				{
+					Name: proto.String("StructOnly"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("meta"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.Struct")},
+					},
+				},
+				{
+					Name: proto.String("AnyOnly"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("detail"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.Any")},
+					},
+				},
+				{
+					Name: proto.String("ListValueOnly"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("items_list"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.ListValue")},
+					},
+				},
+				{
+					Name:      proto.String("OneofOnly"),
+					OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("choice")}},
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("email"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0)},
+						{Name: proto.String("phone"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0)},
+					},
+				},
+			},
+		}
+		combined := &descriptorpb.FileDescriptorSet{
+			File: append(append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), extraFiles...), strictProto),
+		}
 		for _, tc := range []struct {
-			name string
-			opts *Options
+			root       string
+			wantSubstr []string
 		}{
-			{"multi-message bundle without root", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict"}},
-			{"User with map/Struct/oneof", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict", JSONSchemaRootMessage: "User"}},
+			{"MapOnly", []string{"attrs", "map"}},
+			{"StructOnly", []string{"meta", "Struct"}},
+			{"AnyOnly", []string{"detail", "Any"}},
+			{"ListValueOnly", []string{"items_list", "ListValue"}},
+			{"OneofOnly", []string{"choice", "oneof"}},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				g := newPlugin(t, fds, []string{"user.proto"})
-				if err := NewRunner().Generate(g, tc.opts); err == nil {
-					t.Fatalf("expected error for %s, got nil", tc.name)
+			t.Run(tc.root, func(t *testing.T) {
+				g := newPlugin(t, combined, []string{"strict_unsupported.proto"})
+				err := NewRunner().Generate(g, &Options{
+					Lang:                  "jsonschema",
+					Domain:                true,
+					JSONSchemaPreset:      "openai-strict",
+					JSONSchemaRootMessage: tc.root,
+				})
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.root)
+				}
+				for _, want := range tc.wantSubstr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error = %q, want substring %q", err.Error(), want)
+					}
 				}
 			})
 		}
@@ -420,6 +521,7 @@ func TestJSONSchema_PerMessageAndOptions(t *testing.T) {
 		{"unknown root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaRootMessage: "DoesNotExist"}},
 		{"per_message + root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, JSONSchemaRootMessage: "User"}},
 		{"per_message + output_file", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, OutputFile: "out.json"}},
+		{"openai-strict + additional_properties=true", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict", JSONSchemaAdditionalProperties: "true"}},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -572,6 +674,220 @@ func TestJSONSchema_ReviewHardeningEdgeCases(t *testing.T) {
 	kindAnyOf, ok := kindTag["anyOf"].([]any)
 	if !ok || len(kindAnyOf) != 2 || kindAnyOf[1].(map[string]any)["type"] != "null" {
 		t.Errorf("optional const in openai-strict = %v, want anyOf with null branch", kindTag)
+	}
+}
+
+func TestJSONSchema_FullyQualifiedAndStrictEdgeCases(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+
+	// 1. Two imported messages sharing short name Payload, plus imported Item sharing root short name.
+	pkgAProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("pkg_a.proto"),
+		Package: proto.String("a.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/a/v1;av1")},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Payload"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("a_val"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+			{
+				Name: proto.String("Item"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("ext_id"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+		},
+	}
+	pkgBProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("pkg_b.proto"),
+		Package: proto.String("b.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/b/v1;bv1")},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Payload"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("b_val"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+				},
+			},
+		},
+	}
+	enumStrOpts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(enumStrOpts, proto2typepb.E_Field, &proto2typepb.FieldOptions{EnumAsString: proto2typepb.OptionalBool_OPTIONAL_BOOL_TRUE})
+
+	explicitReqOpts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(explicitReqOpts, validate.E_Field, &validate.FieldRules{Required: proto.Bool(true)})
+
+	int64RevOpts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(int64RevOpts, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Int64{
+			Int64: &validate.Int64Rules{
+				GreaterThan: &validate.Int64Rules_Gte{Gte: 9007199254740993},
+				LessThan:    &validate.Int64Rules_Lt{Lt: 9007199254740992},
+			},
+		},
+	})
+	int64FwdOpts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(int64FwdOpts, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Int64{
+			Int64: &validate.Int64Rules{
+				GreaterThan: &validate.Int64Rules_Gte{Gte: 9007199254740992},
+				LessThan:    &validate.Int64Rules_Lt{Lt: 9007199254740993},
+			},
+		},
+	})
+
+	mainProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("main_item.proto"),
+		Package: proto.String("main.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/main/v1;mainv1")},
+		Dependency: []string{
+			"pkg_a.proto",
+			"pkg_b.proto",
+			"buf/validate/validate.proto",
+			"proto2type/options.proto",
+		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: proto.String("Kind"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("KIND_UNSPECIFIED"), Number: proto.Int32(0)},
+					{Name: proto.String("KIND_ONE"), Number: proto.Int32(1)},
+				},
+			},
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name:      proto.String("Item"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("mode")}},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("first"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".a.v1.Payload")},
+					{Name: proto.String("second"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".b.v1.Payload")},
+					{Name: proto.String("ext_item"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".a.v1.Item")},
+					{Name: proto.String("self"), Number: proto.Int32(4), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".main.v1.Item")},
+					{Name: proto.String("label"), Number: proto.Int32(5), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Proto3Optional: proto.Bool(true), Options: explicitReqOpts},
+					{Name: proto.String("note"), Number: proto.Int32(6), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Proto3Optional: proto.Bool(true)},
+					{Name: proto.String("big_rev"), Number: proto.Int32(7), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), Options: int64RevOpts},
+					{Name: proto.String("big_fwd"), Number: proto.Int32(8), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), Options: int64FwdOpts},
+					{Name: proto.String("kind_choice"), Number: proto.Int32(9), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".main.v1.Kind"), OneofIndex: proto.Int32(0), Options: enumStrOpts},
+				},
+				Options: nil,
+			},
+		},
+	}
+
+	// Proto3 optional creates synthetic oneofs at the end of OneofDecl; wire them cleanly.
+	itemMsg := mainProto.MessageType[0]
+	itemMsg.OneofDecl = append(itemMsg.OneofDecl,
+		&descriptorpb.OneofDescriptorProto{Name: proto.String("_label")},
+		&descriptorpb.OneofDescriptorProto{Name: proto.String("_note")},
+	)
+	itemMsg.Field[4].OneofIndex = proto.Int32(1)
+	itemMsg.Field[5].OneofIndex = proto.Int32(2)
+
+	combined := &descriptorpb.FileDescriptorSet{
+		File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), pkgAProto, pkgBProto, mainProto),
+	}
+
+	// Test draft2020-12: collision resolution, enum_as_string oneof, 64-bit bounds.
+	files := runJSONSchemaPlugin(t, combined, []string{"main_item.proto"}, &Options{
+		JSONSchemaRootMessage: "Item",
+	})
+	doc := decodeJSONMap(t, files["main_item.schema.json"])
+	props := doc["properties"].(map[string]any)
+
+	firstRef := props["first"].(map[string]any)["$ref"].(string)
+	secondRef := props["second"].(map[string]any)["$ref"].(string)
+	if firstRef == secondRef || firstRef != "#/$defs/a.v1.Payload" || secondRef != "#/$defs/b.v1.Payload" {
+		t.Errorf("Payload refs = (%q, %q), want (#/$defs/a.v1.Payload, #/$defs/b.v1.Payload)", firstRef, secondRef)
+	}
+	if extRef := props["ext_item"].(map[string]any)["$ref"]; extRef != "#/$defs/a.v1.Item" {
+		t.Errorf("ext_item.$ref = %v, want #/$defs/a.v1.Item", extRef)
+	}
+	if selfRef := props["self"].(map[string]any)["$ref"]; selfRef != "#" {
+		t.Errorf("self.$ref = %v, want #", selfRef)
+	}
+	defs := doc["$defs"].(map[string]any)
+	if _, ok := defs["a.v1.Payload"].(map[string]any)["properties"].(map[string]any)["a_val"]; !ok {
+		t.Errorf("missing a_val in $defs/a.v1.Payload: %v", defs["a.v1.Payload"])
+	}
+	if _, ok := defs["b.v1.Payload"].(map[string]any)["properties"].(map[string]any)["b_val"]; !ok {
+		t.Errorf("missing b_val in $defs/b.v1.Payload: %v", defs["b.v1.Payload"])
+	}
+	if _, ok := defs["a.v1.Item"].(map[string]any)["properties"].(map[string]any)["ext_id"]; !ok {
+		t.Errorf("missing ext_id in $defs/a.v1.Item: %v", defs["a.v1.Item"])
+	}
+	if kindRef := props["kind_choice"].(map[string]any)["$ref"]; kindRef != "#/$defs/Kind" {
+		t.Errorf("kind_choice.$ref = %v, want #/$defs/Kind", kindRef)
+	}
+	if _, ok := defs["Kind"]; !ok {
+		t.Errorf("expected Kind enum definition in $defs, got %v", defs)
+	}
+
+	bigRev := props["big_rev"].(map[string]any)
+	if branches, ok := bigRev["anyOf"].([]any); !ok || len(branches) != 2 {
+		t.Errorf("big_rev = %v, want 2-branch anyOf for reversed int64 bounds", bigRev)
+	}
+	bigFwd := props["big_fwd"].(map[string]any)
+	if _, hasAnyOf := bigFwd["anyOf"]; hasAnyOf {
+		t.Errorf("big_fwd = %v, want no anyOf for forward int64 bounds", bigFwd)
+	}
+	if bigFwd["minimum"] == nil || bigFwd["exclusiveMaximum"] == nil {
+		t.Errorf("big_fwd = %v, want minimum and exclusiveMaximum", bigFwd)
+	}
+
+	// Test openai-strict: explicitly required optional stays non-nullable; unannotated optional is nullable.
+	strictFiles := runJSONSchemaPlugin(t, combined, []string{"main_item.proto"}, &Options{
+		JSONSchemaPreset:      "openai-strict",
+		JSONSchemaRootMessage: "Item",
+	})
+	strictDoc := decodeJSONMap(t, strictFiles["main_item.schema.json"])
+	strictProps := strictDoc["properties"].(map[string]any)
+	if strictProps["label"].(map[string]any)["type"] != "string" {
+		t.Errorf("explicitly required optional label = %v, want non-nullable type string", strictProps["label"])
+	}
+	noteTypes := toStringSlice(t, strictProps["note"].(map[string]any)["type"])
+	if len(noteTypes) != 2 || noteTypes[0] != "string" || noteTypes[1] != "null" {
+		t.Errorf("unannotated optional note type = %v, want [string null]", noteTypes)
+	}
+
+	// Duplicate JSON property name override on oneof variants must fail cleanly.
+	dupName := func() *descriptorpb.FieldOptions {
+		o := &descriptorpb.FieldOptions{}
+		proto.SetExtension(o, proto2typepb.E_Field, &proto2typepb.FieldOptions{Name: "value"})
+		return o
+	}
+	dupProto := &descriptorpb.FileDescriptorProto{
+		Name:       proto.String("dup_oneof.proto"),
+		Package:    proto.String("dup.v1"),
+		Syntax:     proto.String("proto3"),
+		Options:    &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/dup/v1;dupv1")},
+		Dependency: []string{"proto2type/options.proto"},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name:      proto.String("DupMsg"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: proto.String("val")}},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("str_val"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0), Options: dupName()},
+					{Name: proto.String("int_val"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), OneofIndex: proto.Int32(0), Options: dupName()},
+				},
+			},
+		},
+	}
+	dupFDS := &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), dupProto)}
+	dupGen := newPlugin(t, dupFDS, []string{"dup_oneof.proto"})
+	err := NewRunner().Generate(dupGen, &Options{Lang: "jsonschema", Domain: true})
+	if err == nil {
+		t.Fatal("expected error for duplicate JSON property name across oneof variants, got nil")
+	}
+	for _, want := range []string{"value", "str_val", "int_val"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want substring %q", err.Error(), want)
+		}
 	}
 }
 

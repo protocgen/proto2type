@@ -459,6 +459,9 @@ func validateJSONSchemaOptions(opts *Options) error {
 	if opts.JSONSchemaPerMessage && opts.JSONSchemaRootMessage != "" {
 		return fmt.Errorf("proto2type: jsonschema_per_message=true cannot be combined with jsonschema_root_message=%q", opts.JSONSchemaRootMessage)
 	}
+	if opts.JSONSchemaPreset == "openai-strict" && opts.JSONSchemaAdditionalProperties == "true" {
+		return fmt.Errorf("proto2type: jsonschema_additional_properties=true is incompatible with jsonschema_preset=openai-strict")
+	}
 	return nil
 }
 

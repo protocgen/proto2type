@@ -20,6 +20,7 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 	}
 
 	properties := make(map[string]any, len(m.Fields))
+	claimedProps := make(map[string]string, len(m.Fields))
 	var required []string
 	var propertyOrdering []string
 	var oneofNotRules []any
@@ -36,6 +37,12 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 					continue
 				}
 				propName := resolveJSONSchemaFieldName(v.ProtoName, toCamelCase(v.ProtoName), v.NameOverride, ctx.cfg.fieldNames)
+				if prevField, exists := claimedProps[propName]; exists {
+					return nil, fmt.Errorf("proto2type: message %s has duplicate JSON property name %q from proto fields %q and %q", m.Name, propName, prevField, v.ProtoName)
+				}
+				claimedProps[propName] = v.ProtoName
+
+				enumFull := variantEnumFullName(v)
 				varField := &DomainField{
 					Name:                v.ProtoName,
 					CamelName:           toCamelCase(v.ProtoName),
@@ -43,10 +50,10 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 					ScalarKind:          v.ScalarKind,
 					MessageTypeName:     v.TypeName,
 					EnumTypeName:        v.TypeName,
-					EnumFullName:        v.EnumFullName,
+					EnumFullName:        enumFull,
 					ValidateConstraints: v.ValidateConstraints,
 				}
-				propSchema, err := buildSingularSchema(m.Name+"."+v.ProtoName, varField.Kind, varField.ScalarKind, varField.MessageTypeName, varField.EnumTypeName, varField.EnumFullName, ctx)
+				propSchema, err := buildSingularSchema(m.Name+"."+v.ProtoName, varField.Kind, varField.ScalarKind, variantMessageFullName(v), enumFull, ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -80,6 +87,11 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 		}
 
 		propName := resolveJSONSchemaFieldName(f.Name, f.CamelName, f.NameOverride, ctx.cfg.fieldNames)
+		if prevField, exists := claimedProps[propName]; exists {
+			return nil, fmt.Errorf("proto2type: message %s has duplicate JSON property name %q from proto fields %q and %q", m.Name, propName, prevField, f.Name)
+		}
+		claimedProps[propName] = f.Name
+
 		isExplicitReq := f.IsRequired() || (f.ValidateConstraints != nil && f.ValidateConstraints.Required)
 
 		propSchema, err := buildFieldSchema(m.Name, f, ctx)
@@ -87,7 +99,7 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 			return nil, err
 		}
 
-		if ctx.cfg.isOpenAIStrict && (f.Optional || (!isExplicitReq && !f.Repeated)) {
+		if ctx.cfg.isOpenAIStrict && !isExplicitReq && (f.Optional || !f.Repeated) {
 			propSchema = makeNullableSchema(propSchema)
 		}
 
@@ -115,6 +127,75 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 		obj["propertyOrdering"] = propertyOrdering
 	}
 	return obj, nil
+}
+
+func fieldMessageFullName(f *DomainField) string {
+	if f != nil && f.ProtoField != nil && f.ProtoField.Desc.Message() != nil {
+		return string(f.ProtoField.Desc.Message().FullName())
+	}
+	if f != nil {
+		return f.MessageTypeName
+	}
+	return ""
+}
+
+func mapValueMessageFullName(f *DomainField) string {
+	if f != nil && f.ProtoField != nil && f.ProtoField.Desc.IsMap() && f.ProtoField.Desc.MapValue().Message() != nil {
+		return string(f.ProtoField.Desc.MapValue().Message().FullName())
+	}
+	if f != nil && f.MapValue != nil {
+		return f.MapValue.MessageTypeName
+	}
+	return ""
+}
+
+func mapValueEnumFullName(f *DomainField) string {
+	if f != nil && f.MapValue != nil && f.MapValue.EnumFullName != "" {
+		return f.MapValue.EnumFullName
+	}
+	if f != nil && f.ProtoField != nil && f.ProtoField.Desc.IsMap() && f.ProtoField.Desc.MapValue().Enum() != nil {
+		return string(f.ProtoField.Desc.MapValue().Enum().FullName())
+	}
+	if f != nil && f.MapValue != nil {
+		return f.MapValue.EnumTypeName
+	}
+	return ""
+}
+
+func fieldEnumFullName(f *DomainField) string {
+	if f != nil && f.EnumFullName != "" {
+		return f.EnumFullName
+	}
+	if f != nil && f.ProtoField != nil && f.ProtoField.Desc.Enum() != nil {
+		return string(f.ProtoField.Desc.Enum().FullName())
+	}
+	if f != nil {
+		return f.EnumTypeName
+	}
+	return ""
+}
+
+func variantMessageFullName(v *OneofVariant) string {
+	if v != nil && v.ProtoField != nil && v.ProtoField.Desc.Message() != nil {
+		return string(v.ProtoField.Desc.Message().FullName())
+	}
+	if v != nil {
+		return v.TypeName
+	}
+	return ""
+}
+
+func variantEnumFullName(v *OneofVariant) string {
+	if v != nil && v.EnumFullName != "" {
+		return v.EnumFullName
+	}
+	if v != nil && v.ProtoField != nil && v.ProtoField.Desc.Enum() != nil {
+		return string(v.ProtoField.Desc.Enum().FullName())
+	}
+	if v != nil {
+		return v.TypeName
+	}
+	return ""
 }
 
 func isOneofVariantOutputOnly(v *OneofVariant) bool {
@@ -168,7 +249,7 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 		var valSchema map[string]any
 		if f.MapValue != nil {
 			var err error
-			valSchema, err = buildSingularSchema(fieldLabel, f.MapValue.Kind, f.MapValue.ScalarKind, f.MapValue.MessageTypeName, f.MapValue.EnumTypeName, f.MapValue.EnumFullName, ctx)
+			valSchema, err = buildSingularSchema(fieldLabel, f.MapValue.Kind, f.MapValue.ScalarKind, mapValueMessageFullName(f), mapValueEnumFullName(f), ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -184,7 +265,7 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 	}
 
 	if f.Repeated {
-		itemSchema, err := buildSingularSchema(fieldLabel, f.Kind, f.ScalarKind, f.MessageTypeName, f.EnumTypeName, f.EnumFullName, ctx)
+		itemSchema, err := buildSingularSchema(fieldLabel, f.Kind, f.ScalarKind, fieldMessageFullName(f), fieldEnumFullName(f), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +277,7 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 		return s, nil
 	}
 
-	s, err := buildSingularSchema(fieldLabel, f.Kind, f.ScalarKind, f.MessageTypeName, f.EnumTypeName, f.EnumFullName, ctx)
+	s, err := buildSingularSchema(fieldLabel, f.Kind, f.ScalarKind, fieldMessageFullName(f), fieldEnumFullName(f), ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -208,8 +289,7 @@ func buildSingularSchema(
 	fieldLabel string,
 	kind FieldKind,
 	scalarKind protoreflect.Kind,
-	messageTypeName string,
-	enumTypeName string,
+	messageFullName string,
 	enumFullName string,
 	ctx *jsContext,
 ) (map[string]any, error) {
@@ -220,15 +300,15 @@ func buildSingularSchema(
 		if enumFullName == "google.protobuf.NullValue" {
 			return map[string]any{"type": "null"}, nil
 		}
-		return buildRefSchema(enumTypeName, ctx), nil
+		return buildRefSchema(fieldLabel, enumFullName, ctx)
 	case FieldKindMessage:
-		if messageTypeName == "" {
+		if messageFullName == "" {
 			if ctx.cfg.isOpenAIStrict {
 				return nil, fmt.Errorf("proto2type: field %s uses an untyped message object, which is not supported under jsonschema_preset=openai-strict", fieldLabel)
 			}
 			return map[string]any{"type": "object"}, nil
 		}
-		return buildRefSchema(messageTypeName, ctx), nil
+		return buildRefSchema(fieldLabel, messageFullName, ctx)
 	case FieldKindTimestamp:
 		return map[string]any{"type": "string", "format": "date-time"}, nil
 	case FieldKindDuration:
@@ -264,6 +344,9 @@ func buildSingularSchema(
 		}
 		return s, nil
 	case FieldKindListValue:
+		if ctx.cfg.isOpenAIStrict {
+			return nil, fmt.Errorf("proto2type: field %s uses %s, which is not supported under jsonschema_preset=openai-strict", fieldLabel, kind)
+		}
 		return map[string]any{"type": "array"}, nil
 	case FieldKindValue:
 		return map[string]any{}, nil
@@ -298,11 +381,18 @@ func buildScalarSchema(kind protoreflect.Kind, int64Style string) map[string]any
 	}
 }
 
-func buildRefSchema(typeName string, ctx *jsContext) map[string]any {
-	if ctx.rootMessageName != "" && typeName == ctx.rootMessageName {
-		return map[string]any{"$ref": "#"}
+func buildRefSchema(fieldLabel, fullName string, ctx *jsContext) (map[string]any, error) {
+	if fullName == "" {
+		return nil, fmt.Errorf("proto2type: field %s has empty type reference", fieldLabel)
 	}
-	return map[string]any{"$ref": fmt.Sprintf("#/$defs/%s", typeName)}
+	if ctx.rootFullName != "" && fullName == ctx.rootFullName {
+		return map[string]any{"$ref": "#"}, nil
+	}
+	defKey := ctx.defKeyForFullName(fullName)
+	if defKey == "" {
+		return nil, fmt.Errorf("proto2type: unresolved JSON Schema reference %q for field %s", fullName, fieldLabel)
+	}
+	return map[string]any{"$ref": fmt.Sprintf("#/$defs/%s", defKey)}, nil
 }
 
 func makeNullableSchema(s map[string]any) map[string]any {
