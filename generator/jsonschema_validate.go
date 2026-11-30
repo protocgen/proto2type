@@ -53,15 +53,15 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 }
 
 func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstraints, preset string) {
-	if vc.Len != nil {
-		schema["minLength"] = *vc.Len
-		schema["maxLength"] = *vc.Len
-	}
 	if vc.MinLength != nil {
 		schema["minLength"] = *vc.MinLength
 	}
 	if vc.MaxLength != nil {
 		schema["maxLength"] = *vc.MaxLength
+	}
+	if vc.Len != nil {
+		schema["minLength"] = *vc.Len
+		schema["maxLength"] = *vc.Len
 	}
 	if vc.Pattern != "" {
 		schema["pattern"] = vc.Pattern
@@ -108,7 +108,7 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 }
 
 func applyJSONSchemaEnumInConstraint(schema map[string]any, enumTypeName string, inIDs []string, ctx *jsContext) {
-	de := ctx.enumsByName[enumTypeName]
+	de := ctx.lookupEnum(enumTypeName)
 	if de == nil {
 		return
 	}
@@ -178,24 +178,79 @@ func applyJSONSchemaNumericConstraints(schema map[string]any, f *DomainField, vc
 		return v, err == nil
 	}
 
+	var (
+		hasLower bool
+		isGt     bool
+		lowerKey string
+		lowerVal any
+		lowerF   float64
+	)
 	if vc.Gt != nil {
 		if v, ok := parseNum(*vc.Gt); ok {
-			schema["exclusiveMinimum"] = v
+			if fVal, err := strconv.ParseFloat(*vc.Gt, 64); err == nil {
+				hasLower = true
+				isGt = true
+				lowerKey = "exclusiveMinimum"
+				lowerVal = v
+				lowerF = fVal
+			}
 		}
-	}
-	if vc.Gte != nil {
+	} else if vc.Gte != nil {
 		if v, ok := parseNum(*vc.Gte); ok {
-			schema["minimum"] = v
+			if fVal, err := strconv.ParseFloat(*vc.Gte, 64); err == nil {
+				hasLower = true
+				lowerKey = "minimum"
+				lowerVal = v
+				lowerF = fVal
+			}
 		}
 	}
+
+	var (
+		hasUpper bool
+		isLt     bool
+		upperKey string
+		upperVal any
+		upperF   float64
+	)
 	if vc.Lt != nil {
 		if v, ok := parseNum(*vc.Lt); ok {
-			schema["exclusiveMaximum"] = v
+			if fVal, err := strconv.ParseFloat(*vc.Lt, 64); err == nil {
+				hasUpper = true
+				isLt = true
+				upperKey = "exclusiveMaximum"
+				upperVal = v
+				upperF = fVal
+			}
+		}
+	} else if vc.Lte != nil {
+		if v, ok := parseNum(*vc.Lte); ok {
+			if fVal, err := strconv.ParseFloat(*vc.Lte, 64); err == nil {
+				hasUpper = true
+				upperKey = "maximum"
+				upperVal = v
+				upperF = fVal
+			}
 		}
 	}
-	if vc.Lte != nil {
-		if v, ok := parseNum(*vc.Lte); ok {
-			schema["maximum"] = v
+
+	isReversed := hasLower && hasUpper && (lowerF > upperF || (lowerF == upperF && (isGt || isLt)))
+	if isReversed {
+		baseType, hasType := schema["type"]
+		delete(schema, "type")
+		lowerBranch := map[string]any{lowerKey: lowerVal}
+		upperBranch := map[string]any{upperKey: upperVal}
+		if hasType {
+			lowerBranch["type"] = baseType
+			upperBranch["type"] = baseType
+		}
+		schema["anyOf"] = []any{lowerBranch, upperBranch}
+	} else {
+		if hasLower {
+			schema[lowerKey] = lowerVal
+		}
+		if hasUpper {
+			schema[upperKey] = upperVal
 		}
 	}
 	if vc.Const != nil {

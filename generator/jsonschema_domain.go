@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/compiler/protogen"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type resolvedJSONSchemaConfig struct {
@@ -30,7 +31,23 @@ type jsContext struct {
 	cfg             resolvedJSONSchemaConfig
 	msgsByName      map[string]*DomainMessage
 	enumsByName     map[string]*DomainEnum
+	extMsgsByName   map[string]*DomainMessage
+	extEnumsByName  map[string]*DomainEnum
 	rootMessageName string
+}
+
+func (c *jsContext) lookupMessage(name string) *DomainMessage {
+	if dm := c.msgsByName[name]; dm != nil {
+		return dm
+	}
+	return c.extMsgsByName[name]
+}
+
+func (c *jsContext) lookupEnum(name string) *DomainEnum {
+	if de := c.enumsByName[name]; de != nil {
+		return de
+	}
+	return c.extEnumsByName[name]
 }
 
 func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
@@ -112,6 +129,68 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 		}
 	}
 
+	allMsgs, msgsByName, enumsByName := indexDomainFile(ir)
+	extMsgs, extEnums := indexImportedFiles(gen, file, opts)
+
+	cfg := resolveJSONSchemaConfig(opts)
+
+	if opts.JSONSchemaRootMessage != "" {
+		rootMsg := findJSONSchemaRootMessage(allMsgs, opts.JSONSchemaRootMessage)
+		if rootMsg == nil {
+			return fmt.Errorf("proto2type: jsonschema_root_message %q not found in %s", opts.JSONSchemaRootMessage, file.Desc.Path())
+		}
+		outFile, err := resolveJSONSchemaOutputFile(file.Desc.Path(), opts.OutputFile)
+		if err != nil {
+			return err
+		}
+		doc, err := buildRootMessageSchema(ir.SourcePath, rootMsg, msgsByName, enumsByName, extMsgs, extEnums, cfg)
+		if err != nil {
+			return err
+		}
+		return emitJSONSchemaFile(gen, outFile, doc)
+	}
+
+	if opts.JSONSchemaPerMessage {
+		for _, m := range topLevelMsgs {
+			outFile, err := perMessageSchemaFilename(file.Desc.Path(), m.Name)
+			if err != nil {
+				return err
+			}
+			doc, err := buildRootMessageSchema(ir.SourcePath, m, msgsByName, enumsByName, extMsgs, extEnums, cfg)
+			if err != nil {
+				return err
+			}
+			if err := emitJSONSchemaFile(gen, outFile, doc); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	outFile, err := resolveJSONSchemaOutputFile(file.Desc.Path(), opts.OutputFile)
+	if err != nil {
+		return err
+	}
+	if len(topLevelMsgs) == 1 {
+		doc, err := buildRootMessageSchema(ir.SourcePath, topLevelMsgs[0], msgsByName, enumsByName, extMsgs, extEnums, cfg)
+		if err != nil {
+			return err
+		}
+		return emitJSONSchemaFile(gen, outFile, doc)
+	}
+
+	if cfg.isOpenAIStrict {
+		return fmt.Errorf("proto2type: jsonschema_preset=openai-strict requires an object root; specify jsonschema_root_message or jsonschema_per_message=true for %s", file.Desc.Path())
+	}
+
+	doc, err := buildBundleSchema(ir, allMsgs, enumsByName, msgsByName, extMsgs, extEnums, cfg)
+	if err != nil {
+		return err
+	}
+	return emitJSONSchemaFile(gen, outFile, doc)
+}
+
+func indexDomainFile(ir *DomainFile) ([]*DomainMessage, map[string]*DomainMessage, map[string]*DomainEnum) {
 	allMsgs := flattenMessages(ir.Messages)
 	msgsByName := make(map[string]*DomainMessage, len(allMsgs))
 	enumsByName := make(map[string]*DomainEnum, len(ir.Enums))
@@ -127,47 +206,61 @@ func generateJSONSchema(gen *protogen.Plugin, file *protogen.File, opts *Options
 			enumsByName[ne.Name] = ne
 		}
 	}
+	return allMsgs, msgsByName, enumsByName
+}
 
-	cfg := resolveJSONSchemaConfig(opts)
+func isWellKnownOrAnnotationProto(p string) bool {
+	return strings.HasPrefix(p, "google/protobuf/") ||
+		strings.HasPrefix(p, "google/api/") ||
+		strings.HasPrefix(p, "buf/validate/") ||
+		strings.HasPrefix(p, "proto2type/")
+}
 
-	if opts.JSONSchemaRootMessage != "" {
-		rootMsg := findJSONSchemaRootMessage(allMsgs, opts.JSONSchemaRootMessage)
-		if rootMsg == nil {
-			return fmt.Errorf("proto2type: jsonschema_root_message %q not found in %s", opts.JSONSchemaRootMessage, file.Desc.Path())
-		}
-		outFile, err := resolveJSONSchemaOutputFile(file.Desc.Path(), opts.OutputFile)
-		if err != nil {
-			return err
-		}
-		doc := buildRootMessageSchema(rootMsg, msgsByName, enumsByName, cfg)
-		return emitJSONSchemaFile(gen, outFile, doc)
+func indexImportedFiles(gen *protogen.Plugin, root *protogen.File, opts *Options) (map[string]*DomainMessage, map[string]*DomainEnum) {
+	extMsgs := make(map[string]*DomainMessage)
+	extEnums := make(map[string]*DomainEnum)
+	if gen == nil || root == nil {
+		return extMsgs, extEnums
 	}
 
-	if opts.JSONSchemaPerMessage {
-		for _, m := range topLevelMsgs {
-			outFile, err := perMessageSchemaFilename(file.Desc.Path(), m.Name)
-			if err != nil {
-				return err
+	byPath := make(map[string]*protogen.File, len(gen.Files))
+	for _, f := range gen.Files {
+		byPath[f.Desc.Path()] = f
+	}
+
+	visited := map[string]bool{root.Desc.Path(): true}
+	var walkImports func(f *protogen.File)
+	walkImports = func(f *protogen.File) {
+		imports := f.Desc.Imports()
+		for i := 0; i < imports.Len(); i++ {
+			impPath := imports.Get(i).Path()
+			if visited[impPath] || isWellKnownOrAnnotationProto(impPath) {
+				continue
 			}
-			doc := buildRootMessageSchema(m, msgsByName, enumsByName, cfg)
-			if err := emitJSONSchemaFile(gen, outFile, doc); err != nil {
-				return err
+			visited[impPath] = true
+			impFile := byPath[impPath]
+			if impFile == nil || impFile.Desc.Syntax() == protoreflect.Proto2 {
+				continue
 			}
+			impIR, err := BuildDomainFile(impFile, opts)
+			if err == nil {
+				_, mMap, eMap := indexDomainFile(impIR)
+				for k, v := range mMap {
+					if _, exists := extMsgs[k]; !exists {
+						extMsgs[k] = v
+					}
+				}
+				for k, v := range eMap {
+					if _, exists := extEnums[k]; !exists {
+						extEnums[k] = v
+					}
+				}
+			}
+			walkImports(impFile)
 		}
-		return nil
 	}
-
-	outFile, err := resolveJSONSchemaOutputFile(file.Desc.Path(), opts.OutputFile)
-	if err != nil {
-		return err
-	}
-	if len(topLevelMsgs) == 1 {
-		doc := buildRootMessageSchema(topLevelMsgs[0], msgsByName, enumsByName, cfg)
-		return emitJSONSchemaFile(gen, outFile, doc)
-	}
-
-	doc := buildBundleSchema(ir, allMsgs, enumsByName, msgsByName, cfg)
-	return emitJSONSchemaFile(gen, outFile, doc)
+	walkImports(root)
+	return extMsgs, extEnums
 }
 
 func findJSONSchemaRootMessage(msgs []*DomainMessage, target string) *DomainMessage {
@@ -216,19 +309,27 @@ func emitJSONSchemaFile(gen *protogen.Plugin, outFile string, doc map[string]any
 }
 
 func buildRootMessageSchema(
+	sourcePath string,
 	rootMsg *DomainMessage,
 	msgsByName map[string]*DomainMessage,
 	enumsByName map[string]*DomainEnum,
+	extMsgs map[string]*DomainMessage,
+	extEnums map[string]*DomainEnum,
 	cfg resolvedJSONSchemaConfig,
-) map[string]any {
+) (map[string]any, error) {
 	ctx := &jsContext{
 		cfg:             cfg,
 		msgsByName:      msgsByName,
 		enumsByName:     enumsByName,
+		extMsgsByName:   extMsgs,
+		extEnumsByName:  extEnums,
 		rootMessageName: rootMsg.Name,
 	}
 
-	doc := buildMessageObjectSchema(rootMsg, ctx)
+	doc, err := buildMessageObjectSchema(rootMsg, ctx)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.emitSchemaURI {
 		doc["$schema"] = "https://json-schema.org/draft/2020-12/schema"
 	}
@@ -237,25 +338,15 @@ func buildRootMessageSchema(
 		doc["description"] = rootMsg.Comment
 	}
 
-	reachMsgs, reachEnums := collectReachableDefs(rootMsg, ctx)
-	defs := make(map[string]any, len(reachMsgs)+len(reachEnums))
-	for _, msgName := range reachMsgs {
-		if msgName == rootMsg.Name {
-			continue
-		}
-		if dm := msgsByName[msgName]; dm != nil {
-			defs[msgName] = buildMessageObjectSchema(dm, ctx)
-		}
-	}
-	for _, enumName := range reachEnums {
-		if de := enumsByName[enumName]; de != nil {
-			defs[enumName] = buildEnumSchema(de, cfg)
-		}
+	defs := make(map[string]any)
+	processed := map[string]bool{rootMsg.Name: true}
+	if err := resolveTransitiveDefs(sourcePath, doc, defs, processed, ctx); err != nil {
+		return nil, err
 	}
 	if len(defs) > 0 {
 		doc["$defs"] = defs
 	}
-	return doc
+	return doc, nil
 }
 
 func buildBundleSchema(
@@ -263,12 +354,16 @@ func buildBundleSchema(
 	allMsgs []*DomainMessage,
 	enumsByName map[string]*DomainEnum,
 	msgsByName map[string]*DomainMessage,
+	extMsgs map[string]*DomainMessage,
+	extEnums map[string]*DomainEnum,
 	cfg resolvedJSONSchemaConfig,
-) map[string]any {
+) (map[string]any, error) {
 	ctx := &jsContext{
-		cfg:         cfg,
-		msgsByName:  msgsByName,
-		enumsByName: enumsByName,
+		cfg:            cfg,
+		msgsByName:     msgsByName,
+		enumsByName:    enumsByName,
+		extMsgsByName:  extMsgs,
+		extEnumsByName: extEnums,
 	}
 
 	doc := make(map[string]any, 3)
@@ -278,105 +373,87 @@ func buildBundleSchema(
 	doc["title"] = ir.SourcePath
 
 	defs := make(map[string]any, len(allMsgs)+len(enumsByName))
+	processed := make(map[string]bool, len(allMsgs)+len(enumsByName))
 	for _, m := range allMsgs {
 		if m.Skip {
 			continue
 		}
-		defs[m.Name] = buildMessageObjectSchema(m, ctx)
+		processed[m.Name] = true
+		obj, err := buildMessageObjectSchema(m, ctx)
+		if err != nil {
+			return nil, err
+		}
+		defs[m.Name] = obj
 	}
 	for name, e := range enumsByName {
+		processed[name] = true
 		defs[name] = buildEnumSchema(e, cfg)
+	}
+	if err := resolveTransitiveDefs(ir.SourcePath, doc, defs, processed, ctx); err != nil {
+		return nil, err
 	}
 	if len(defs) > 0 {
 		doc["$defs"] = defs
 	}
-	return doc
+	return doc, nil
 }
 
-func collectReachableDefs(rootMsg *DomainMessage, ctx *jsContext) (msgNames, enumNames []string) {
-	seenMsgs := map[string]bool{rootMsg.Name: true}
-	seenEnums := map[string]bool{}
-
-	recordEnumRef := func(enumType, enumFullName string, vc *ValidateConstraints) {
-		if enumType == "" || enumFullName == "google.protobuf.NullValue" {
-			return
-		}
-		// Enum fields with a narrowed `buf.validate` `in` list inline their values directly
-		// instead of referencing $defs.
-		if ctx.cfg.emitValidation && vc != nil && !vc.IgnoreEmpty && len(vc.In) > 0 {
-			if ctx.enumsByName[enumType] != nil {
-				return
-			}
-		}
-		seenEnums[enumType] = true
+func resolveTransitiveDefs(
+	sourcePath string,
+	rootNode map[string]any,
+	defs map[string]any,
+	processed map[string]bool,
+	ctx *jsContext,
+) error {
+	pendingMap := make(map[string]bool)
+	collectDefRefs(rootNode, pendingMap)
+	for _, v := range defs {
+		collectDefRefs(v, pendingMap)
 	}
 
-	var walkMessage func(m *DomainMessage)
-	walkMessage = func(m *DomainMessage) {
-		for _, f := range m.Fields {
-			if f.Computed != nil {
-				continue
+	for {
+		var pending []string
+		for refName := range pendingMap {
+			if !processed[refName] {
+				pending = append(pending, refName)
 			}
-			if f.IsOneof {
-				if oo := findOneof(m, f.OneofTypeName); oo != nil {
-					for _, v := range oo.Variants {
-						switch v.Kind {
-						case FieldKindMessage:
-							if v.TypeName != "" && !seenMsgs[v.TypeName] {
-								seenMsgs[v.TypeName] = true
-								if target := ctx.msgsByName[v.TypeName]; target != nil {
-									walkMessage(target)
-								}
-							}
-						case FieldKindEnum:
-							recordEnumRef(v.TypeName, v.EnumFullName, v.ValidateConstraints)
-						}
-					}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		sort.Strings(pending)
+		for _, name := range pending {
+			processed[name] = true
+			if dm := ctx.lookupMessage(name); dm != nil {
+				obj, err := buildMessageObjectSchema(dm, ctx)
+				if err != nil {
+					return err
 				}
-				continue
-			}
-			if ctx.cfg.excludeOutputOnly && f.IsOutputOnly() {
-				continue
-			}
-			if f.IsMap && f.MapValue != nil {
-				switch f.MapValue.Kind {
-				case FieldKindMessage:
-					if f.MapValue.MessageTypeName != "" && !seenMsgs[f.MapValue.MessageTypeName] {
-						seenMsgs[f.MapValue.MessageTypeName] = true
-						if target := ctx.msgsByName[f.MapValue.MessageTypeName]; target != nil {
-							walkMessage(target)
-						}
-					}
-				case FieldKindEnum:
-					recordEnumRef(f.MapValue.EnumTypeName, f.MapValue.EnumFullName, nil)
-				}
-				continue
-			}
-			switch f.Kind {
-			case FieldKindMessage:
-				if f.MessageTypeName != "" && !seenMsgs[f.MessageTypeName] {
-					seenMsgs[f.MessageTypeName] = true
-					if target := ctx.msgsByName[f.MessageTypeName]; target != nil {
-						walkMessage(target)
-					}
-				}
-			case FieldKindEnum:
-				recordEnumRef(f.EnumTypeName, f.EnumFullName, f.ValidateConstraints)
+				defs[name] = obj
+				collectDefRefs(obj, pendingMap)
+			} else if de := ctx.lookupEnum(name); de != nil {
+				defs[name] = buildEnumSchema(de, ctx.cfg)
+			} else {
+				return fmt.Errorf("proto2type: unresolved JSON Schema reference %q in %s", name, sourcePath)
 			}
 		}
 	}
+}
 
-	walkMessage(rootMsg)
-
-	for name := range seenMsgs {
-		if name != rootMsg.Name {
-			msgNames = append(msgNames, name)
+func collectDefRefs(node any, out map[string]bool) {
+	switch val := node.(type) {
+	case map[string]any:
+		if ref, ok := val["$ref"].(string); ok {
+			if target, trimmed := strings.CutPrefix(ref, "#/$defs/"); trimmed && target != "" {
+				out[target] = true
+			}
+		}
+		for _, child := range val {
+			collectDefRefs(child, out)
+		}
+	case []any:
+		for _, item := range val {
+			collectDefRefs(item, out)
 		}
 	}
-	for name := range seenEnums {
-		enumNames = append(enumNames, name)
-	}
-	sort.Strings(msgNames)
-	sort.Strings(enumNames)
-	return msgNames, enumNames
 }

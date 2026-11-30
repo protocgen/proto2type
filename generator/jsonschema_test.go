@@ -138,6 +138,16 @@ func TestJSONSchema_Draft2020_UserProtoBundle(t *testing.T) {
 		t.Errorf("User.required = %v, want email and display_name", reqSlice)
 	}
 
+	// Oneof mutual exclusion rule in draft2020-12.
+	allOf, ok := user["allOf"].([]any)
+	if !ok || len(allOf) != 1 {
+		t.Fatalf("User.allOf = %v, want 1 mutual exclusion entry", user["allOf"])
+	}
+	notReq := allOf[0].(map[string]any)["not"].(map[string]any)["required"].([]any)
+	if len(notReq) != 2 || notReq[0] != "contact_email" || notReq[1] != "contact_phone" {
+		t.Errorf("oneof mutual exclusion = %v", notReq)
+	}
+
 	// Category self-reference in bundle mode points into #/$defs/Category.
 	cat := defs["Category"].(map[string]any)
 	catParent := cat["properties"].(map[string]any)["parent"].(map[string]any)
@@ -149,10 +159,10 @@ func TestJSONSchema_Draft2020_UserProtoBundle(t *testing.T) {
 func TestJSONSchema_OpenAIStrict_RootMessage(t *testing.T) {
 	fds := buildFileDescriptorSet(t)
 
-	t.Run("User root", func(t *testing.T) {
+	t.Run("Address root", func(t *testing.T) {
 		files := runJSONSchemaPlugin(t, fds, []string{"user.proto"}, &Options{
 			JSONSchemaPreset:      "openai-strict",
-			JSONSchemaRootMessage: "User",
+			JSONSchemaRootMessage: "Address",
 		})
 		doc := decodeJSONMap(t, files["user.schema.json"])
 		assertOpenAIStrictInvariants(t, doc)
@@ -177,6 +187,37 @@ func TestJSONSchema_OpenAIStrict_RootMessage(t *testing.T) {
 		childrenItems := props["children"].(map[string]any)["items"].(map[string]any)
 		if childrenItems["$ref"] != "#" {
 			t.Errorf("Category.children.items.$ref = %v, want #", childrenItems["$ref"])
+		}
+	})
+
+	t.Run("ModelReviewResponse root", func(t *testing.T) {
+		contractFile := buildCodeReviewerContractProto(t)
+		combined := &descriptorpb.FileDescriptorSet{
+			File: append(fds.File, contractFile),
+		}
+		files := runJSONSchemaPlugin(t, combined, []string{"review_contract.proto"}, &Options{
+			JSONSchemaPreset:            "openai-strict",
+			JSONSchemaRootMessage:       "ModelReviewResponse",
+			JSONSchemaExcludeOutputOnly: true,
+		})
+		doc := decodeJSONMap(t, files["review_contract.schema.json"])
+		assertOpenAIStrictInvariants(t, doc)
+	})
+
+	t.Run("rejects bundle and unsupported map/Struct/oneof shapes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts *Options
+		}{
+			{"multi-message bundle without root", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict"}},
+			{"User with map/Struct/oneof", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict", JSONSchemaRootMessage: "User"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := newPlugin(t, fds, []string{"user.proto"})
+				if err := NewRunner().Generate(g, tc.opts); err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+			})
 		}
 	})
 }
@@ -387,6 +428,150 @@ func TestJSONSchema_PerMessageAndOptions(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestJSONSchema_ReviewHardeningEdgeCases(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+
+	outOnly := &descriptorpb.FieldOptions{}
+	proto.SetExtension(outOnly, annotations.E_FieldBehavior, []annotations.FieldBehavior{annotations.FieldBehavior_OUTPUT_ONLY})
+
+	lenAndMinMax := &descriptorpb.FieldOptions{}
+	proto.SetExtension(lenAndMinMax, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_String_{
+			String_: &validate.StringRules{
+				Len:    proto.Uint64(5),
+				MinLen: proto.Uint64(1),
+				MaxLen: proto.Uint64(10),
+			},
+		},
+	})
+
+	reversedRange := &descriptorpb.FieldOptions{}
+	proto.SetExtension(reversedRange, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Int32{
+			Int32: &validate.Int32Rules{
+				GreaterThan: &validate.Int32Rules_Gte{Gte: 10},
+				LessThan:    &validate.Int32Rules_Lt{Lt: 5},
+			},
+		},
+	})
+
+	constStr := &descriptorpb.FieldOptions{}
+	proto.SetExtension(constStr, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_String_{
+			String_: &validate.StringRules{Const: proto.String("fixed")},
+		},
+	})
+
+	repeatedEnumIn := &descriptorpb.FieldOptions{}
+	proto.SetExtension(repeatedEnumIn, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Enum{
+			Enum: &validate.EnumRules{In: []int32{1}},
+		},
+	})
+
+	commonProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("common_shared.proto"),
+		Package: proto.String("common.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/common/v1;commonv1")},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: proto.String("SharedState"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("SHARED_STATE_UNSPECIFIED"), Number: proto.Int32(0)},
+					{Name: proto.String("SHARED_STATE_READY"), Number: proto.Int32(1)},
+				},
+			},
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("SharedMeta"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("source"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+		},
+	}
+
+	edgeProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("edge_contract.proto"),
+		Package: proto.String("edge.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/edge/v1;edgev1")},
+		Dependency: []string{
+			"common_shared.proto",
+			"google/api/field_behavior.proto",
+			"buf/validate/validate.proto",
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("EdgeDoc"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("result")},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("shared"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".common.v1.SharedMeta")},
+					{Name: proto.String("states"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".common.v1.SharedState"), Options: repeatedEnumIn},
+					{Name: proto.String("exact_code"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Options: lenAndMinMax},
+					{Name: proto.String("outside"), Number: proto.Int32(4), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), Options: reversedRange},
+					{Name: proto.String("kind_tag"), Number: proto.Int32(5), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Options: constStr},
+					{Name: proto.String("server_id"), Number: proto.Int32(6), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0), Options: outOnly},
+					{Name: proto.String("client_text"), Number: proto.Int32(7), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0)},
+				},
+			},
+		},
+	}
+
+	combined := &descriptorpb.FileDescriptorSet{
+		File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), commonProto, edgeProto),
+	}
+
+	// 1. Cross-file refs, repeated enum $defs retention, len precedence, reversed range, and oneof OUTPUT_ONLY exclusion.
+	files := runJSONSchemaPlugin(t, combined, []string{"edge_contract.proto"}, &Options{
+		JSONSchemaRootMessage:       "EdgeDoc",
+		JSONSchemaExcludeOutputOnly: true,
+	})
+	doc := decodeJSONMap(t, files["edge_contract.schema.json"])
+	defs := doc["$defs"].(map[string]any)
+	if _, ok := defs["SharedMeta"]; !ok {
+		t.Error("expected cross-file imported SharedMeta in $defs")
+	}
+	if _, ok := defs["SharedState"]; !ok {
+		t.Error("expected repeated enum SharedState in $defs when repeated items keep $ref")
+	}
+
+	props := doc["properties"].(map[string]any)
+	exact := props["exact_code"].(map[string]any)
+	if exact["minLength"] != float64(5) || exact["maxLength"] != float64(5) {
+		t.Errorf("exact_code lengths = %v, want minLength=5 maxLength=5", exact)
+	}
+	outside := props["outside"].(map[string]any)
+	branches, ok := outside["anyOf"].([]any)
+	if !ok || len(branches) != 2 {
+		t.Fatalf("reversed range outside = %v, want 2-branch anyOf", outside)
+	}
+	if _, hasServerID := props["server_id"]; hasServerID {
+		t.Error("OUTPUT_ONLY oneof variant server_id should be excluded when jsonschema_exclude_output_only=true")
+	}
+	if _, hasAllOf := doc["allOf"]; hasAllOf {
+		t.Errorf("single remaining oneof variant should not emit allOf mutual exclusion: %v", doc["allOf"])
+	}
+
+	// 2. openai-strict with optional const/enum and excluded OUTPUT_ONLY oneof variant.
+	strictFiles := runJSONSchemaPlugin(t, combined, []string{"edge_contract.proto"}, &Options{
+		JSONSchemaPreset:            "openai-strict",
+		JSONSchemaRootMessage:       "EdgeDoc",
+		JSONSchemaExcludeOutputOnly: true,
+	})
+	strictDoc := decodeJSONMap(t, strictFiles["edge_contract.schema.json"])
+	strictProps := strictDoc["properties"].(map[string]any)
+	kindTag := strictProps["kind_tag"].(map[string]any)
+	kindAnyOf, ok := kindTag["anyOf"].([]any)
+	if !ok || len(kindAnyOf) != 2 || kindAnyOf[1].(map[string]any)["type"] != "null" {
+		t.Errorf("optional const in openai-strict = %v, want anyOf with null branch", kindTag)
 	}
 }
 
