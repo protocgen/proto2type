@@ -278,6 +278,28 @@ export const UserSchema = z.object({
 
 > **Migration**: switching from types-only to full Zod is a zero-diff upgrade — all `interface` and `type` definitions are structurally identical to `z.infer<typeof Schema>`.
 
+### JSON Schema (Draft 2020-12, OpenAI Structured Outputs, Gemini)
+
+Generate standard JSON Schema Draft 2020-12 or provider-ready LLM structured output schemas (`openai-strict`, `gemini`) directly from `.proto` files:
+
+```yaml
+# buf.gen.yaml
+version: v2
+plugins:
+  - local: protoc-gen-proto2type
+    out: gen/schema
+    opt:
+      - lang=jsonschema
+      - jsonschema_preset=openai-strict
+      - jsonschema_root_message=ModelReviewResponse
+      - jsonschema_exclude_output_only=true
+```
+
+Presets:
+- `draft2020-12` (default): `$schema`, `buf.validate` constraints (`minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `minItems`, `maxItems`, `uniqueItems`), `readOnly`, `deprecated`
+- `openai-strict`: omits `$schema`, sets `additionalProperties: false` on every object, makes every property `required` (nullable when optional), wraps nullable `$ref`s in `anyOf` without sibling keywords
+- `gemini`: emits `additionalProperties: false`, `propertyOrdering`, `REQUIRED`-only `required` arrays, and `description` from leading comments
+
 ### Validation
 
 When `validate=true` (or a language-specific strategy), `proto2type` reads `buf.validate` constraints from your protos and generates native validation code.

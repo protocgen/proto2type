@@ -1,0 +1,327 @@
+package generator
+
+import (
+	"fmt"
+	"strings"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) map[string]any {
+	obj := map[string]any{
+		"type": "object",
+	}
+	if m.Comment != "" {
+		obj["description"] = m.Comment
+	}
+	if ctx.cfg.hasAdditionalProp {
+		obj["additionalProperties"] = ctx.cfg.additionalPropVal
+	}
+
+	properties := make(map[string]any, len(m.Fields))
+	var required []string
+	var propertyOrdering []string
+
+	for _, f := range m.Fields {
+		if f.Computed != nil {
+			continue
+		}
+		if f.IsOneof {
+			oo := findOneof(m, f.OneofTypeName)
+			for _, v := range oo.Variants {
+				propName := resolveJSONSchemaFieldName(v.ProtoName, toCamelCase(v.ProtoName), v.NameOverride, ctx.cfg.fieldNames)
+				varField := &DomainField{
+					Name:                v.ProtoName,
+					CamelName:           toCamelCase(v.ProtoName),
+					Kind:                v.Kind,
+					ScalarKind:          v.ScalarKind,
+					MessageTypeName:     v.TypeName,
+					EnumTypeName:        v.TypeName,
+					EnumFullName:        v.EnumFullName,
+					ValidateConstraints: v.ValidateConstraints,
+				}
+				propSchema := buildSingularSchema(varField.Kind, varField.ScalarKind, varField.MessageTypeName, varField.EnumTypeName, varField.EnumFullName, ctx)
+				applyJSONSchemaConstraints(propSchema, varField, v.ValidateConstraints, ctx)
+				if ctx.cfg.isOpenAIStrict {
+					propSchema = makeNullableSchema(propSchema)
+					required = append(required, propName)
+				}
+				properties[propName] = propSchema
+				propertyOrdering = append(propertyOrdering, propName)
+			}
+			continue
+		}
+		if ctx.cfg.excludeOutputOnly && f.IsOutputOnly() {
+			continue
+		}
+
+		propName := resolveJSONSchemaFieldName(f.Name, f.CamelName, f.NameOverride, ctx.cfg.fieldNames)
+		isExplicitReq := f.IsRequired() || (f.ValidateConstraints != nil && f.ValidateConstraints.Required)
+
+		propSchema := buildFieldSchema(f, ctx)
+
+		if ctx.cfg.isOpenAIStrict && (f.Optional || (!isExplicitReq && !f.Repeated)) {
+			propSchema = makeNullableSchema(propSchema)
+		}
+
+		attachFieldMetadata(propSchema, f, ctx)
+
+		properties[propName] = propSchema
+		propertyOrdering = append(propertyOrdering, propName)
+
+		if ctx.cfg.isOpenAIStrict || isExplicitReq {
+			required = append(required, propName)
+		}
+	}
+
+	obj["properties"] = properties
+	if len(required) > 0 || ctx.cfg.isOpenAIStrict {
+		if required == nil {
+			required = []string{}
+		}
+		obj["required"] = required
+	}
+	if ctx.cfg.isGemini && len(propertyOrdering) > 0 {
+		obj["propertyOrdering"] = propertyOrdering
+	}
+	return obj
+}
+
+func resolveJSONSchemaFieldName(snakeName, camelName, override, fieldNamesMode string) string {
+	if override != "" {
+		return override
+	}
+	if fieldNamesMode == "camelCase" && camelName != "" {
+		return camelName
+	}
+	return snakeName
+}
+
+func attachFieldMetadata(propSchema map[string]any, f *DomainField, ctx *jsContext) {
+	// OpenAI strict mode forbids keywords adjacent to a bare $ref object.
+	if ctx.cfg.isOpenAIStrict {
+		if _, isBareRef := propSchema["$ref"]; isBareRef {
+			return
+		}
+	}
+	if f.Comment != "" {
+		propSchema["description"] = f.Comment
+	}
+	if ctx.cfg.preset == "draft2020-12" {
+		if f.IsOutputOnly() {
+			propSchema["readOnly"] = true
+		}
+		if f.Deprecated {
+			propSchema["deprecated"] = true
+		}
+	}
+}
+
+func buildFieldSchema(f *DomainField, ctx *jsContext) map[string]any {
+	if f.IsMap {
+		var valSchema map[string]any
+		if f.MapValue != nil {
+			valSchema = buildSingularSchema(f.MapValue.Kind, f.MapValue.ScalarKind, f.MapValue.MessageTypeName, f.MapValue.EnumTypeName, f.MapValue.EnumFullName, ctx)
+		} else {
+			valSchema = map[string]any{}
+		}
+		s := map[string]any{
+			"type":                 "object",
+			"additionalProperties": valSchema,
+		}
+		applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+		return s
+	}
+
+	if f.Repeated {
+		itemSchema := buildSingularSchema(f.Kind, f.ScalarKind, f.MessageTypeName, f.EnumTypeName, f.EnumFullName, ctx)
+		s := map[string]any{
+			"type":  "array",
+			"items": itemSchema,
+		}
+		applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+		return s
+	}
+
+	s := buildSingularSchema(f.Kind, f.ScalarKind, f.MessageTypeName, f.EnumTypeName, f.EnumFullName, ctx)
+	applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+	return s
+}
+
+func buildSingularSchema(
+	kind FieldKind,
+	scalarKind protoreflect.Kind,
+	messageTypeName string,
+	enumTypeName string,
+	enumFullName string,
+	ctx *jsContext,
+) map[string]any {
+	switch kind {
+	case FieldKindScalar:
+		return buildScalarSchema(scalarKind, ctx.cfg.int64Style)
+	case FieldKindEnum:
+		if enumFullName == "google.protobuf.NullValue" {
+			return map[string]any{"type": "null"}
+		}
+		return buildRefSchema(enumTypeName, ctx)
+	case FieldKindMessage:
+		if messageTypeName == "" {
+			return map[string]any{"type": "object"}
+		}
+		return buildRefSchema(messageTypeName, ctx)
+	case FieldKindTimestamp:
+		return map[string]any{"type": "string", "format": "date-time"}
+	case FieldKindDuration:
+		return map[string]any{"type": "string", "pattern": `^-?[0-9]+(\.[0-9]+)?s$`}
+	case FieldKindWrapperBool:
+		return map[string]any{"type": []string{"boolean", "null"}}
+	case FieldKindWrapperInt32, FieldKindWrapperUInt32:
+		return map[string]any{"type": []string{"integer", "null"}}
+	case FieldKindWrapperInt64, FieldKindWrapperUInt64:
+		if ctx.cfg.int64Style == "string" {
+			return map[string]any{"type": []string{"string", "null"}}
+		}
+		return map[string]any{"type": []string{"integer", "null"}}
+	case FieldKindWrapperFloat, FieldKindWrapperDouble:
+		return map[string]any{"type": []string{"number", "null"}}
+	case FieldKindWrapperString:
+		return map[string]any{"type": []string{"string", "null"}}
+	case FieldKindWrapperBytes:
+		return map[string]any{"type": []string{"string", "null"}, "contentEncoding": "base64"}
+	case FieldKindStruct, FieldKindEmpty, FieldKindAny:
+		s := map[string]any{"type": "object"}
+		if kind == FieldKindEmpty && ctx.cfg.hasAdditionalProp {
+			s["properties"] = map[string]any{}
+			s["additionalProperties"] = ctx.cfg.additionalPropVal
+			if ctx.cfg.isOpenAIStrict {
+				s["required"] = []string{}
+			}
+		}
+		return s
+	case FieldKindListValue:
+		return map[string]any{"type": "array"}
+	case FieldKindValue:
+		return map[string]any{}
+	case FieldKindFieldMask:
+		return map[string]any{"type": "string"}
+	default:
+		return map[string]any{}
+	}
+}
+
+func buildScalarSchema(kind protoreflect.Kind, int64Style string) map[string]any {
+	switch kind {
+	case protoreflect.BoolKind:
+		return map[string]any{"type": "boolean"}
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		return map[string]any{"type": "integer"}
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		if int64Style == "string" {
+			return map[string]any{"type": "string"}
+		}
+		return map[string]any{"type": "integer"}
+	case protoreflect.FloatKind, protoreflect.DoubleKind:
+		return map[string]any{"type": "number"}
+	case protoreflect.StringKind:
+		return map[string]any{"type": "string"}
+	case protoreflect.BytesKind:
+		return map[string]any{"type": "string", "contentEncoding": "base64"}
+	default:
+		return map[string]any{}
+	}
+}
+
+func buildRefSchema(typeName string, ctx *jsContext) map[string]any {
+	if ctx.rootMessageName != "" && typeName == ctx.rootMessageName {
+		return map[string]any{"$ref": "#"}
+	}
+	return map[string]any{"$ref": fmt.Sprintf("#/$defs/%s", typeName)}
+}
+
+func makeNullableSchema(s map[string]any) map[string]any {
+	if len(s) == 0 {
+		return s
+	}
+	if t, ok := s["type"]; ok {
+		switch tv := t.(type) {
+		case string:
+			if tv == "null" {
+				return s
+			}
+			s["type"] = []string{tv, "null"}
+			return s
+		case []string:
+			for _, item := range tv {
+				if item == "null" {
+					return s
+				}
+			}
+			s["type"] = append(tv, "null")
+			return s
+		}
+	}
+	if anyOf, ok := s["anyOf"].([]any); ok {
+		for _, item := range anyOf {
+			if m, ok := item.(map[string]any); ok && m["type"] == "null" {
+				return s
+			}
+		}
+		s["anyOf"] = append(anyOf, map[string]any{"type": "null"})
+		return s
+	}
+	return map[string]any{
+		"anyOf": []any{
+			s,
+			map[string]any{"type": "null"},
+		},
+	}
+}
+
+func buildEnumSchema(e *DomainEnum, cfg resolvedJSONSchemaConfig) map[string]any {
+	s := make(map[string]any, 3)
+	if cfg.enumStyle == "integer" {
+		s["type"] = "integer"
+		vals := make([]int32, 0, len(e.Values))
+		for _, v := range e.Values {
+			vals = append(vals, v.Number)
+		}
+		s["enum"] = vals
+	} else {
+		s["type"] = "string"
+		vals := enumStringValues(e, cfg.enumStyle)
+		s["enum"] = vals
+	}
+	if e.Comment != "" {
+		s["description"] = e.Comment
+	}
+	return s
+}
+
+func enumStringValues(e *DomainEnum, enumStyle string) []string {
+	vals := make([]string, 0, len(e.Values))
+	for _, v := range e.Values {
+		if enumStyle == "proto" {
+			vals = append(vals, v.ProtoName)
+			continue
+		}
+		isUnspecified := v.IsDefault && (strings.HasSuffix(v.ProtoName, "_UNSPECIFIED") || v.ProtoName == "UNSPECIFIED")
+		if isUnspecified && len(e.Values) > 1 {
+			continue
+		}
+		vals = append(vals, toSnakeCase(v.Name))
+	}
+	return vals
+}
+
+func formatEnumValue(v *DomainEnumValue, enumStyle string) any {
+	switch enumStyle {
+	case "integer":
+		return v.Number
+	case "proto":
+		return v.ProtoName
+	default:
+		return toSnakeCase(v.Name)
+	}
+}

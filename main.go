@@ -53,7 +53,7 @@ func main() {
 	var flags flag.FlagSet
 	opts := &generator.Options{}
 
-	flags.StringVar(&opts.Lang, "lang", "go", "target language: go, python, kotlin, typescript")
+	flags.StringVar(&opts.Lang, "lang", "go", "target language: go, rust, python, kotlin, typescript, jsonschema")
 	flags.StringVar(&opts.Backend, "backend", "", "storage backend: firestore, mongo, dynamodb, datastore, spanner, sqlite, buffa, jsonrpc, postgres, doris, starrocks")
 	flags.StringVar(&opts.PostgresMode, "postgres_mode", "", "postgres backend mode: ''/'orm' (struct), 'none' (disabled), 'hcl' (Atlas HCL), 'ddl' (SQL DDL), 'both'/'tables'/'all' (struct + HCL + DDL), 'search_index' (HAPI-style FHIR search index extraction)")
 	flags.StringVar(&opts.PostgresSearchParams, "postgres_search_params", "", "path to FHIR SearchParameter JSON bundle (required for postgres_mode=search_index)")
@@ -85,6 +85,14 @@ func main() {
 	flags.StringVar(&opts.TSOutputSuffix, "ts_output_suffix", ".type", "TypeScript: output file suffix (default .type)")
 	flags.Var(presetFlag{opts: opts}, "ts_preset", "TypeScript: preset (zod-strict, types-only)")
 	flags.BoolVar(&opts.GoConstructor, "go_constructor", true, "generate NewXxx() constructors for types with required fields")
+	flags.StringVar(&opts.JSONSchemaPreset, "jsonschema_preset", "", "JSON Schema preset: draft2020-12, openai-strict, gemini")
+	flags.StringVar(&opts.JSONSchemaFieldNames, "jsonschema_field_names", "snake_case", "JSON Schema property names: snake_case, camelCase")
+	flags.StringVar(&opts.JSONSchemaRootMessage, "jsonschema_root_message", "", "JSON Schema: emit specific message at root with reachable $defs")
+	flags.BoolVar(&opts.JSONSchemaPerMessage, "jsonschema_per_message", false, "JSON Schema: emit one <file>_<message>.schema.json per top-level message")
+	flags.StringVar(&opts.JSONSchemaAdditionalProperties, "jsonschema_additional_properties", "", "JSON Schema: override additionalProperties (true, false)")
+	flags.StringVar(&opts.JSONSchemaInt64, "jsonschema_int64", "integer", "JSON Schema: int64 representation (integer, string)")
+	flags.StringVar(&opts.JSONSchemaEnumStyle, "jsonschema_enum_style", "short", "JSON Schema: enum style (short, proto, integer)")
+	flags.BoolVar(&opts.JSONSchemaExcludeOutputOnly, "jsonschema_exclude_output_only", false, "JSON Schema: omit fields with field_behavior=OUTPUT_ONLY")
 	flags.BoolVar(&opts.Debug, "debug", false, "emit IR debug information to stderr")
 
 	protogen.Options{
