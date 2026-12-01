@@ -113,7 +113,9 @@ func (r *Runner) GenerateFile(gen *protogen.Plugin, file *protogen.File, opts *O
 		return generatePython(gen, file, opts)
 	case "typescript":
 		return generateTypeScript(gen, file, opts)
+	case "jsonschema":
+		return generateJSONSchema(gen, file, opts)
 	default:
-		return fmt.Errorf("proto2type: unsupported language %q (supported: go, rust, kotlin, python, typescript)", opts.Lang)
+		return fmt.Errorf("proto2type: unsupported language %q (supported: go, rust, kotlin, python, typescript, jsonschema)", opts.Lang)
 	}
 }

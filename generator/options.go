@@ -170,6 +170,40 @@ type Options struct {
 	// Default: true.
 	GoConstructor bool
 
+	// JSONSchemaPreset selects the JSON Schema dialect/compatibility preset:
+	// "" / "draft2020-12" (default), "openai-strict", or "gemini".
+	JSONSchemaPreset string
+
+	// JSONSchemaFieldNames controls property naming in emitted JSON Schemas:
+	// "" / "snake_case" (default) or "camelCase".
+	JSONSchemaFieldNames string
+
+	// JSONSchemaRootMessage emits a single message at the root of the schema with
+	// only its transitively reachable $defs (matched by Name or FullName).
+	JSONSchemaRootMessage string
+
+	// JSONSchemaPerMessage emits one self-contained <base>_<message>.schema.json
+	// per non-skipped top-level message in the proto file.
+	JSONSchemaPerMessage bool
+
+	// JSONSchemaAdditionalProperties overrides additionalProperties on object schemas:
+	// "" (preset default: "false" for openai-strict/gemini, omitted for draft2020-12),
+	// "true", or "false".
+	JSONSchemaAdditionalProperties string
+
+	// JSONSchemaInt64 controls 64-bit integer representation in JSON Schema:
+	// "" / "integer" (default) or "string".
+	JSONSchemaInt64 string
+
+	// JSONSchemaEnumStyle controls enum serialization in JSON Schema:
+	// "" / "short" (default: prefix-stripped lowercase snake_case, skipping *_UNSPECIFIED),
+	// "proto" (raw proto enum names), or "integer" (numeric values).
+	JSONSchemaEnumStyle string
+
+	// JSONSchemaExcludeOutputOnly omits fields annotated with
+	// google.api.field_behavior = OUTPUT_ONLY from emitted JSON Schemas.
+	JSONSchemaExcludeOutputOnly bool
+
 	// Debug emits IR debug information to stderr when set.
 	Debug bool
 }
@@ -387,6 +421,47 @@ func validateLangBackendOptions(opts *Options) error {
 			return fmt.Errorf("proto2type: postgres_mode=%q (Go search_index) is not supported for lang=%q", opts.PostgresMode, opts.Lang)
 		}
 	}
+	if opts.Lang == "jsonschema" {
+		return validateJSONSchemaOptions(opts)
+	}
+	return nil
+}
+
+func validateJSONSchemaOptions(opts *Options) error {
+	if opts.Backend != "" {
+		return fmt.Errorf("proto2type: jsonschema does not support backend %q", opts.Backend)
+	}
+	switch opts.JSONSchemaPreset {
+	case "", "draft2020-12", "openai-strict", "gemini":
+	default:
+		return fmt.Errorf("proto2type: unknown jsonschema_preset %q (must be 'draft2020-12', 'openai-strict', or 'gemini')", opts.JSONSchemaPreset)
+	}
+	switch opts.JSONSchemaFieldNames {
+	case "", "snake_case", "camelCase":
+	default:
+		return fmt.Errorf("proto2type: unknown jsonschema_field_names %q (must be 'snake_case' or 'camelCase')", opts.JSONSchemaFieldNames)
+	}
+	switch opts.JSONSchemaAdditionalProperties {
+	case "", "true", "false":
+	default:
+		return fmt.Errorf("proto2type: unknown jsonschema_additional_properties %q (must be '', 'true', or 'false')", opts.JSONSchemaAdditionalProperties)
+	}
+	switch opts.JSONSchemaInt64 {
+	case "", "integer", "string":
+	default:
+		return fmt.Errorf("proto2type: unknown jsonschema_int64 %q (must be 'integer' or 'string')", opts.JSONSchemaInt64)
+	}
+	switch opts.JSONSchemaEnumStyle {
+	case "", "short", "proto", "integer":
+	default:
+		return fmt.Errorf("proto2type: unknown jsonschema_enum_style %q (must be 'short', 'proto', or 'integer')", opts.JSONSchemaEnumStyle)
+	}
+	if opts.JSONSchemaPerMessage && opts.JSONSchemaRootMessage != "" {
+		return fmt.Errorf("proto2type: jsonschema_per_message=true cannot be combined with jsonschema_root_message=%q", opts.JSONSchemaRootMessage)
+	}
+	if opts.JSONSchemaPreset == "openai-strict" && opts.JSONSchemaAdditionalProperties == "true" {
+		return fmt.Errorf("proto2type: jsonschema_additional_properties=true is incompatible with jsonschema_preset=openai-strict")
+	}
 	return nil
 }
 
@@ -401,6 +476,9 @@ func ValidateOutputFileOptions(opts *Options, generatedFileCount int) error {
 	}
 	if err := validateLangBackendOptions(opts); err != nil {
 		return err
+	}
+	if opts.Lang == "jsonschema" && opts.JSONSchemaPerMessage {
+		return fmt.Errorf("output_file cannot be used with jsonschema_per_message=true")
 	}
 	emitDomain := willEmitDomain(opts)
 	if emitDomain && opts.Backend != "" {

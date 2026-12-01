@@ -12,9 +12,9 @@ Target language for code generation.
 
 | Default | `go` |
 |---|---|
-| Values | `go`, `rust`, `python`, `kotlin`, `typescript` |
+| Values | `go`, `rust`, `python`, `kotlin`, `typescript`, `jsonschema` |
 
-> **Note:** `go`, `rust`, `python`, `kotlin`, and `typescript` are currently supported. Other languages are on the [roadmap](README.md#roadmap).
+> **Note:** `go`, `rust`, `python`, `kotlin`, `typescript`, and `jsonschema` are currently supported. Other languages are on the [roadmap](README.md#roadmap).
 
 #### Rust-specific behaviour
 
@@ -96,6 +96,21 @@ When `lang=typescript`:
 | `python_preset` | _(none)_ | Python: preset (a2a) |
 | `python_description` | _(none)_ | Python: module-level docstring |
 | `python_strip_proto_suffix` | `false` | Python: use base.py instead of base_pb2_pydantic.py |
+
+##### JSON Schema Plugin Options
+
+When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`):
+
+| Option | Default | Description |
+|---|---|---|
+| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, or `gemini` |
+| `jsonschema_field_names` | `snake_case` | Property naming: `snake_case` or `camelCase` |
+| `jsonschema_root_message` | _(none)_ | Emit a single message at root with only transitively reachable `$defs` |
+| `jsonschema_per_message` | `false` | Emit one self-contained `.schema.json` per top-level message |
+| `jsonschema_additional_properties` | _(preset)_ | Override `additionalProperties` on object schemas (`true`, `false`) |
+| `jsonschema_int64` | `integer` | 64-bit integer type: `integer` or `string` |
+| `jsonschema_enum_style` | `short` | Enum values: `short` (lowercase snake_case without `*_UNSPECIFIED`), `proto`, or `integer` |
+| `jsonschema_exclude_output_only` | `false` | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` |
 
 ### `backend`
 
@@ -240,6 +255,21 @@ Behavior per language:
 | `python_preset` | _(none)_ | Python: preset (a2a) |
 | `python_description` | _(none)_ | Python: module-level docstring |
 | `python_strip_proto_suffix` | `false` | Python: use base.py instead of base_pb2_pydantic.py |
+
+##### JSON Schema Plugin Options
+
+When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`):
+
+| Option | Default | Description |
+|---|---|---|
+| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, or `gemini` |
+| `jsonschema_field_names` | `snake_case` | Property naming: `snake_case` or `camelCase` |
+| `jsonschema_root_message` | _(none)_ | Emit a single message at root with only transitively reachable `$defs` |
+| `jsonschema_per_message` | `false` | Emit one self-contained `.schema.json` per top-level message |
+| `jsonschema_additional_properties` | _(preset)_ | Override `additionalProperties` on object schemas (`true`, `false`) |
+| `jsonschema_int64` | `integer` | 64-bit integer type: `integer` or `string` |
+| `jsonschema_enum_style` | `short` | Enum values: `short` (lowercase snake_case without `*_UNSPECIFIED`), `proto`, or `integer` |
+| `jsonschema_exclude_output_only` | `false` | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` |
 | `ts_int64` | `string` | TypeScript: int64 representation (string, bigint) |
 | `ts_enum_style` | `enum` | TypeScript: enum style (enum, native) |
 | `ts_explicit_types` | `true` | TypeScript: emit explicit interface types |
