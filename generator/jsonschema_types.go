@@ -57,7 +57,9 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 				if err != nil {
 					return nil, err
 				}
-				applyJSONSchemaConstraints(propSchema, varField, v.ValidateConstraints, ctx)
+				if err := applyJSONSchemaConstraints(propSchema, varField, v.ValidateConstraints, ctx); err != nil {
+					return nil, err
+				}
 				if ctx.cfg.isOpenAIStrict {
 					propSchema = makeNullableSchema(propSchema)
 					required = append(required, propName)
@@ -99,7 +101,9 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 			return nil, err
 		}
 
-		if ctx.cfg.isOpenAIStrict && !isExplicitReq && (f.Optional || !f.Repeated) {
+		if isExplicitReq && !f.Repeated && f.Kind.IsWrapper() {
+			stripNullFromSchema(propSchema)
+		} else if ctx.cfg.isOpenAIStrict && !isExplicitReq && (f.Optional || !f.Repeated) {
 			propSchema = makeNullableSchema(propSchema)
 		}
 
@@ -260,7 +264,9 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 			"type":                 "object",
 			"additionalProperties": valSchema,
 		}
-		applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+		if err := applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx); err != nil {
+			return nil, err
+		}
 		return s, nil
 	}
 
@@ -273,7 +279,9 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 			"type":  "array",
 			"items": itemSchema,
 		}
-		applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+		if err := applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx); err != nil {
+			return nil, err
+		}
 		return s, nil
 	}
 
@@ -281,7 +289,9 @@ func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx)
+	if err := applyJSONSchemaConstraints(s, f, f.ValidateConstraints, ctx); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -399,7 +409,9 @@ func makeNullableSchema(s map[string]any) map[string]any {
 	if len(s) == 0 {
 		return s
 	}
-	if anyOf, ok := s["anyOf"].([]any); ok {
+	_, hasEnum := s["enum"]
+	_, hasConst := s["const"]
+	if anyOf, ok := s["anyOf"].([]any); ok && !hasEnum && !hasConst {
 		for _, item := range anyOf {
 			if m, ok := item.(map[string]any); ok && m["type"] == "null" {
 				return s
@@ -408,8 +420,6 @@ func makeNullableSchema(s map[string]any) map[string]any {
 		s["anyOf"] = append(anyOf, map[string]any{"type": "null"})
 		return s
 	}
-	_, hasEnum := s["enum"]
-	_, hasConst := s["const"]
 	_, hasRef := s["$ref"]
 	if !hasEnum && !hasConst && !hasRef {
 		if t, ok := s["type"]; ok {
@@ -445,6 +455,44 @@ func makeNullableSchema(s map[string]any) map[string]any {
 		wrapped["description"] = desc
 	}
 	return wrapped
+}
+
+func stripNullFromSchema(s map[string]any) {
+	if t, ok := s["type"]; ok {
+		switch tv := t.(type) {
+		case []string:
+			filtered := make([]string, 0, len(tv))
+			for _, item := range tv {
+				if item != "null" {
+					filtered = append(filtered, item)
+				}
+			}
+			if len(filtered) == 1 {
+				s["type"] = filtered[0]
+			} else if len(filtered) > 1 {
+				s["type"] = filtered
+			}
+		case []any:
+			filtered := make([]string, 0, len(tv))
+			for _, item := range tv {
+				if str, ok := item.(string); ok && str != "null" {
+					filtered = append(filtered, str)
+				}
+			}
+			if len(filtered) == 1 {
+				s["type"] = filtered[0]
+			} else if len(filtered) > 1 {
+				s["type"] = filtered
+			}
+		}
+	}
+	if anyOf, ok := s["anyOf"].([]any); ok {
+		for _, item := range anyOf {
+			if m, ok := item.(map[string]any); ok {
+				stripNullFromSchema(m)
+			}
+		}
+	}
 }
 
 func buildEnumSchema(e *DomainEnum, cfg resolvedJSONSchemaConfig) map[string]any {

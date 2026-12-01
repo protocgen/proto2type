@@ -296,10 +296,10 @@ func TestJSONSchema_OpenAIStrict_RootMessage(t *testing.T) {
 			root       string
 			wantSubstr []string
 		}{
-			{"MapOnly", []string{"attrs", "map"}},
-			{"StructOnly", []string{"meta", "Struct"}},
-			{"AnyOnly", []string{"detail", "Any"}},
-			{"ListValueOnly", []string{"items_list", "ListValue"}},
+			{"MapOnly", []string{"attrs", "map", "not supported under jsonschema_preset=openai-strict"}},
+			{"StructOnly", []string{"meta", "Struct", "not supported under jsonschema_preset=openai-strict"}},
+			{"AnyOnly", []string{"detail", "Any", "not supported under jsonschema_preset=openai-strict"}},
+			{"ListValueOnly", []string{"items_list", "ListValue", "not supported under jsonschema_preset=openai-strict"}},
 			{"OneofOnly", []string{"choice", "oneof"}},
 		} {
 			t.Run(tc.root, func(t *testing.T) {
@@ -521,7 +521,6 @@ func TestJSONSchema_PerMessageAndOptions(t *testing.T) {
 		{"unknown root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaRootMessage: "DoesNotExist"}},
 		{"per_message + root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, JSONSchemaRootMessage: "User"}},
 		{"per_message + output_file", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, OutputFile: "out.json"}},
-		{"openai-strict + additional_properties=true", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPreset: "openai-strict", JSONSchemaAdditionalProperties: "true"}},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,6 +530,32 @@ func TestJSONSchema_PerMessageAndOptions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("openai-strict + additional_properties=true isolated", func(t *testing.T) {
+		g := newPlugin(t, fds, []string{"user.proto"})
+		err := NewRunner().Generate(g, &Options{
+			Lang:                           "jsonschema",
+			Domain:                         true,
+			JSONSchemaPreset:               "openai-strict",
+			JSONSchemaRootMessage:          "Address",
+			JSONSchemaAdditionalProperties: "true",
+		})
+		if err == nil {
+			t.Fatal("expected error for openai-strict + additional_properties=true, got nil")
+		}
+		if !strings.Contains(err.Error(), "jsonschema_additional_properties=true") {
+			t.Errorf("error = %q, want mention of jsonschema_additional_properties=true", err.Error())
+		}
+
+		okFiles := runJSONSchemaPlugin(t, fds, []string{"user.proto"}, &Options{
+			JSONSchemaPreset:               "openai-strict",
+			JSONSchemaRootMessage:          "Address",
+			JSONSchemaAdditionalProperties: "false",
+		})
+		if _, ok := okFiles["user.schema.json"]; !ok {
+			t.Fatalf("expected user.schema.json when additional_properties=false, got %v", mapKeys(okFiles))
+		}
+	})
 }
 
 func TestJSONSchema_ReviewHardeningEdgeCases(t *testing.T) {
@@ -888,6 +913,159 @@ func TestJSONSchema_FullyQualifiedAndStrictEdgeCases(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want substring %q", err.Error(), want)
 		}
+	}
+
+	// Package-less imported Payload colliding with local a.Payload must get distinct $defs keys.
+	noPkgProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("nopkg.proto"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/nopkg;nopkg")},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Payload"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("nopkg_val"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum()},
+				},
+			},
+		},
+	}
+	reqBehavior := &descriptorpb.FieldOptions{}
+	proto.SetExtension(reqBehavior, annotations.E_FieldBehavior, []annotations.FieldBehavior{annotations.FieldBehavior_REQUIRED})
+	revAndInInt64 := &descriptorpb.FieldOptions{}
+	proto.SetExtension(revAndInInt64, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Int64{
+			Int64: &validate.Int64Rules{
+				GreaterThan: &validate.Int64Rules_Gte{Gte: 20},
+				LessThan:    &validate.Int64Rules_Lt{Lt: 10},
+				In:          []int64{5, 25},
+			},
+		},
+	})
+	openEnumIn := &descriptorpb.FieldOptions{}
+	proto.SetExtension(openEnumIn, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Enum{
+			Enum: &validate.EnumRules{In: []int32{7}},
+		},
+	})
+
+	pkgCollisionProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("pkg_collision.proto"),
+		Package: proto.String("a"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/a;av1")},
+		Dependency: []string{
+			"nopkg.proto",
+			"google/protobuf/wrappers.proto",
+			"google/api/field_behavior.proto",
+			"buf/validate/validate.proto",
+		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: proto.String("OpenStatus"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: proto.String("OPEN_STATUS_UNSPECIFIED"), Number: proto.Int32(0)},
+					{Name: proto.String("OPEN_STATUS_OK"), Number: proto.Int32(1)},
+				},
+			},
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Payload"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("local_val"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+			{
+				Name: proto.String("Holder"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("local_p"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".a.Payload")},
+					{Name: proto.String("ext_p"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".Payload")},
+					{Name: proto.String("req_wrap"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.StringValue"), Options: reqBehavior},
+					{Name: proto.String("opt_wrap"), Number: proto.Int32(4), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.StringValue")},
+					{Name: proto.String("num_choice"), Number: proto.Int32(5), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), Options: revAndInInt64},
+				},
+			},
+			{
+				Name: proto.String("EnumHolder"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("status"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".a.OpenStatus"), Options: openEnumIn},
+				},
+			},
+		},
+	}
+	colFDS := &descriptorpb.FileDescriptorSet{
+		File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), noPkgProto, pkgCollisionProto),
+	}
+
+	colStrict := runJSONSchemaPlugin(t, colFDS, []string{"pkg_collision.proto"}, &Options{
+		JSONSchemaPreset:      "openai-strict",
+		JSONSchemaRootMessage: "Holder",
+	})
+	colDoc := decodeJSONMap(t, colStrict["pkg_collision.schema.json"])
+	colProps := colDoc["properties"].(map[string]any)
+	localRef := colProps["local_p"].(map[string]any)["anyOf"].([]any)[0].(map[string]any)["$ref"].(string)
+	extRef := colProps["ext_p"].(map[string]any)["anyOf"].([]any)[0].(map[string]any)["$ref"].(string)
+	if localRef == extRef || localRef != "#/$defs/Payload" || extRef != "#/$defs/Payload_2" {
+		t.Errorf("package-less collision refs = (%q, %q), want (#/$defs/Payload, #/$defs/Payload_2)", localRef, extRef)
+	}
+	colDefs := colDoc["$defs"].(map[string]any)
+	if _, ok := colDefs["Payload"].(map[string]any)["properties"].(map[string]any)["local_val"]; !ok {
+		t.Errorf("expected local_val in $defs/Payload: %v", colDefs["Payload"])
+	}
+	if _, ok := colDefs["Payload_2"].(map[string]any)["properties"].(map[string]any)["nopkg_val"]; !ok {
+		t.Errorf("expected nopkg_val in $defs/Payload_2: %v", colDefs["Payload_2"])
+	}
+
+	if reqWrapType := colProps["req_wrap"].(map[string]any)["type"]; reqWrapType != "string" {
+		t.Errorf("required StringValue type = %v, want non-nullable \"string\"", reqWrapType)
+	}
+	optWrapTypes := toStringSlice(t, colProps["opt_wrap"].(map[string]any)["type"])
+	if len(optWrapTypes) != 2 || optWrapTypes[0] != "string" || optWrapTypes[1] != "null" {
+		t.Errorf("optional StringValue type = %v, want [string null]", optWrapTypes)
+	}
+
+	numChoice := colProps["num_choice"].(map[string]any)
+	outerAnyOf, ok := numChoice["anyOf"].([]any)
+	if !ok || len(outerAnyOf) != 2 {
+		t.Fatalf("num_choice = %v, want outer 2-branch anyOf", numChoice)
+	}
+	if outerAnyOf[1].(map[string]any)["type"] != "null" {
+		t.Errorf("num_choice anyOf[1] = %v, want type null", outerAnyOf[1])
+	}
+	if _, hasEnumSibling := numChoice["enum"]; hasEnumSibling {
+		t.Errorf("num_choice must not keep enum sibling outside null-branch wrapper: %v", numChoice)
+	}
+	innerConstrained := outerAnyOf[0].(map[string]any)
+	if _, ok := innerConstrained["anyOf"].([]any); !ok || innerConstrained["enum"] == nil {
+		t.Errorf("num_choice inner branch = %v, want reversed anyOf + enum inside non-null branch", innerConstrained)
+	}
+
+	// Open enum.in=[7]: integer style emits {type: integer, enum: [7]}; short style fails explicitly.
+	intEnumOnly := runJSONSchemaPlugin(t, colFDS, []string{"pkg_collision.proto"}, &Options{
+		JSONSchemaEnumStyle:   "integer",
+		JSONSchemaRootMessage: "EnumHolder",
+	})
+	enumDoc := decodeJSONMap(t, intEnumOnly["pkg_collision.schema.json"])
+	statusSchema := enumDoc["properties"].(map[string]any)["status"].(map[string]any)
+	if statusSchema["type"] != "integer" {
+		t.Errorf("open enum in=[7] integer mode type = %v, want integer", statusSchema["type"])
+	}
+	if _, hasRef := statusSchema["$ref"]; hasRef {
+		t.Errorf("open enum in=[7] should drop $ref, got %v", statusSchema)
+	}
+	allowedNums := statusSchema["enum"].([]any)
+	if len(allowedNums) != 1 || allowedNums[0] != float64(7) {
+		t.Errorf("open enum in=[7] enum = %v, want [7]", allowedNums)
+	}
+
+	shortEnumGen := newPlugin(t, colFDS, []string{"pkg_collision.proto"})
+	if err := NewRunner().Generate(shortEnumGen, &Options{
+		Lang:                  "jsonschema",
+		Domain:                true,
+		JSONSchemaEnumStyle:   "short",
+		JSONSchemaRootMessage: "EnumHolder",
+	}); err == nil {
+		t.Fatal("expected error for open enum in=[7] under jsonschema_enum_style=short, got nil")
 	}
 }
 

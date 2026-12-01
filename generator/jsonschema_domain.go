@@ -92,10 +92,17 @@ func newJSContext(
 	fullNameByDefKey := make(map[string]string, len(msgsByFull)+len(enumsByFull))
 	usedDefKeys := make(map[string]bool, len(msgsByFull)+len(enumsByFull))
 
-	assignLocalKey := func(fullName, shortName string) {
-		key := shortName
+	assignUniqueKey := func(fullName, preferred string) {
+		key := preferred
 		if usedDefKeys[key] {
-			key = fullName
+			base := fullName
+			if base == "" {
+				base = preferred
+			}
+			key = base
+			for suffix := 2; usedDefKeys[key]; suffix++ {
+				key = fmt.Sprintf("%s_%d", base, suffix)
+			}
 		}
 		usedDefKeys[key] = true
 		defKeyByFull[fullName] = key
@@ -106,27 +113,25 @@ func newJSContext(
 		if m.Skip {
 			continue
 		}
-		assignLocalKey(m.FullName, m.Name)
+		assignUniqueKey(m.FullName, m.Name)
 	}
 	for _, e := range localEnums {
-		assignLocalKey(e.FullName, e.Name)
-	}
-
-	assignImportedKey := func(fullName, shortName string) {
-		key := shortName
-		if shortCounts[shortName] > 1 || usedDefKeys[key] {
-			key = fullName
-		}
-		usedDefKeys[key] = true
-		defKeyByFull[fullName] = key
-		fullNameByDefKey[key] = fullName
+		assignUniqueKey(e.FullName, e.Name)
 	}
 
 	for _, fullName := range extMsgKeys {
-		assignImportedKey(fullName, msgsByFull[fullName].Name)
+		preferred := msgsByFull[fullName].Name
+		if shortCounts[preferred] > 1 {
+			preferred = fullName
+		}
+		assignUniqueKey(fullName, preferred)
 	}
 	for _, fullName := range extEnumKeys {
-		assignImportedKey(fullName, enumsByFull[fullName].Name)
+		preferred := enumsByFull[fullName].Name
+		if shortCounts[preferred] > 1 {
+			preferred = fullName
+		}
+		assignUniqueKey(fullName, preferred)
 	}
 
 	rootFullName := ""

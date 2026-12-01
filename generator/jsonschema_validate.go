@@ -8,9 +8,9 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *ValidateConstraints, ctx *jsContext) {
+func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *ValidateConstraints, ctx *jsContext) error {
 	if !ctx.cfg.emitValidation || vc == nil || vc.IgnoreEmpty {
-		return
+		return nil
 	}
 
 	if f.IsMap {
@@ -22,7 +22,7 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 				schema["maxProperties"] = *vc.MaxItems
 			}
 		}
-		return
+		return nil
 	}
 
 	if f.Repeated {
@@ -35,22 +35,22 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 		if vc.Unique && ctx.cfg.preset == "draft2020-12" {
 			schema["uniqueItems"] = true
 		}
-		return
+		return nil
 	}
 
 	if f.Kind == FieldKindWrapperString || (f.Kind == FieldKindScalar && f.ScalarKind == protoreflect.StringKind) {
 		applyJSONSchemaStringConstraints(schema, vc, ctx.cfg.preset)
-		return
+		return nil
 	}
 
 	if f.Kind == FieldKindEnum && len(vc.In) > 0 {
-		applyJSONSchemaEnumInConstraint(schema, fieldEnumFullName(f), vc.In, ctx)
-		return
+		return applyJSONSchemaEnumInConstraint(schema, f.Name, fieldEnumFullName(f), vc, ctx)
 	}
 
 	if isJSONSchemaNumericField(f, ctx.cfg.int64Style) {
 		applyJSONSchemaNumericConstraints(schema, f, vc)
 	}
+	return nil
 }
 
 func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstraints, preset string) {
@@ -108,23 +108,33 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 	}
 }
 
-func applyJSONSchemaEnumInConstraint(schema map[string]any, enumFullName string, inIDs []string, ctx *jsContext) {
+func applyJSONSchemaEnumInConstraint(schema map[string]any, fieldLabel, enumFullName string, vc *ValidateConstraints, ctx *jsContext) error {
 	de := ctx.lookupEnumByFullName(enumFullName)
 	if de == nil {
-		return
+		return fmt.Errorf("proto2type: unresolved enum %q for field %s", enumFullName, fieldLabel)
 	}
 	byNumber := make(map[string]*DomainEnumValue, len(de.Values))
 	for _, v := range de.Values {
 		byNumber[fmt.Sprintf("%d", v.Number)] = v
 	}
-	var allowed []any
-	for _, idStr := range inIDs {
+	allowed := make([]any, 0, len(vc.In))
+	for _, idStr := range vc.In {
 		if v := byNumber[idStr]; v != nil {
 			allowed = append(allowed, formatEnumValue(v, ctx.cfg.enumStyle))
+			continue
 		}
+		if ctx.cfg.enumStyle == "integer" && !vc.DefinedOnly {
+			num, err := strconv.ParseInt(idStr, 10, 32)
+			if err != nil {
+				return fmt.Errorf("proto2type: invalid enum allowlist value %q for field %s", idStr, fieldLabel)
+			}
+			allowed = append(allowed, int32(num))
+			continue
+		}
+		return fmt.Errorf("proto2type: field %s enum allowlist value %q cannot be represented with jsonschema_enum_style=%s", fieldLabel, idStr, ctx.cfg.enumStyle)
 	}
 	if len(allowed) == 0 {
-		return
+		return fmt.Errorf("proto2type: field %s has empty representable enum allowlist with jsonschema_enum_style=%s", fieldLabel, ctx.cfg.enumStyle)
 	}
 	delete(schema, "$ref")
 	if ctx.cfg.enumStyle == "integer" {
@@ -133,6 +143,7 @@ func applyJSONSchemaEnumInConstraint(schema map[string]any, enumFullName string,
 		schema["type"] = "string"
 	}
 	schema["enum"] = allowed
+	return nil
 }
 
 func isJSONSchemaNumericField(f *DomainField, int64Style string) bool {
