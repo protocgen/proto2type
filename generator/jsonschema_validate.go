@@ -109,6 +109,14 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 }
 
 func applyJSONSchemaEnumInConstraint(schema map[string]any, fieldLabel, enumFullName string, vc *ValidateConstraints, ctx *jsContext) error {
+	if enumFullName == "google.protobuf.NullValue" {
+		for _, idStr := range vc.In {
+			if idStr != "0" {
+				return fmt.Errorf("proto2type: field %s google.protobuf.NullValue allowlist value %q is not representable as JSON null", fieldLabel, idStr)
+			}
+		}
+		return nil
+	}
 	de := ctx.lookupEnumByFullName(enumFullName)
 	if de == nil {
 		return fmt.Errorf("proto2type: unresolved enum %q for field %s", enumFullName, fieldLabel)

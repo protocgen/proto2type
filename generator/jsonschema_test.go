@@ -1067,6 +1067,58 @@ func TestJSONSchema_FullyQualifiedAndStrictEdgeCases(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for open enum in=[7] under jsonschema_enum_style=short, got nil")
 	}
+
+	// google.protobuf.NullValue with enum.in=[0] preserves {"type": "null"}; non-zero in fails.
+	nullIn0 := &descriptorpb.FieldOptions{}
+	proto.SetExtension(nullIn0, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Enum{Enum: &validate.EnumRules{In: []int32{0}}},
+	})
+	nullIn1 := &descriptorpb.FieldOptions{}
+	proto.SetExtension(nullIn1, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Enum{Enum: &validate.EnumRules{In: []int32{1}}},
+	})
+	nullProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("null_enum.proto"),
+		Package: proto.String("nullv.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{GoPackage: proto.String("github.com/example/nullv/v1;nullvv1")},
+		Dependency: []string{
+			"google/protobuf/struct.proto",
+			"buf/validate/validate.proto",
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("NullOk"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("n"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".google.protobuf.NullValue"), Options: nullIn0},
+				},
+			},
+			{
+				Name: proto.String("NullBad"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("n"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".google.protobuf.NullValue"), Options: nullIn1},
+				},
+			},
+		},
+	}
+	nullFDS := &descriptorpb.FileDescriptorSet{
+		File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), nullProto),
+	}
+	nullFiles := runJSONSchemaPlugin(t, nullFDS, []string{"null_enum.proto"}, &Options{
+		JSONSchemaRootMessage: "NullOk",
+	})
+	nullDoc := decodeJSONMap(t, nullFiles["null_enum.schema.json"])
+	if gotType := nullDoc["properties"].(map[string]any)["n"].(map[string]any)["type"]; gotType != "null" {
+		t.Errorf("NullValue with enum.in=[0] type = %v, want \"null\"", gotType)
+	}
+	nullBadGen := newPlugin(t, nullFDS, []string{"null_enum.proto"})
+	if err := NewRunner().Generate(nullBadGen, &Options{
+		Lang:                  "jsonschema",
+		Domain:                true,
+		JSONSchemaRootMessage: "NullBad",
+	}); err == nil {
+		t.Fatal("expected error for NullValue with enum.in=[1], got nil")
+	}
 }
 
 func buildCodeReviewerContractProto(t *testing.T) *descriptorpb.FileDescriptorProto {
