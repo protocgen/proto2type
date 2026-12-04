@@ -392,6 +392,37 @@ func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {
 		return false
 	}
 
+	if strings.HasPrefix(bt, "STRUCT<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "STRUCT<") && strings.HasSuffix(at, ">") {
+			innerB := strings.TrimSuffix(strings.TrimPrefix(bt, "STRUCT<"), ">")
+			innerA := strings.TrimSuffix(strings.TrimPrefix(at, "STRUCT<"), ">")
+			fieldsB := splitTopLevelCommaList(innerB)
+			fieldsA := splitTopLevelCommaList(innerA)
+			if len(fieldsB) == 0 || len(fieldsB) != len(fieldsA) {
+				return false
+			}
+			for i := range fieldsB {
+				cB := strings.IndexByte(fieldsB[i], ':')
+				cA := strings.IndexByte(fieldsA[i], ':')
+				if cB <= 0 || cB >= len(fieldsB[i])-1 || cA <= 0 || cA >= len(fieldsA[i])-1 {
+					return false
+				}
+				nameB := strings.TrimSpace(fieldsB[i][:cB])
+				nameA := strings.TrimSpace(fieldsA[i][:cA])
+				if nameB != nameA {
+					return false
+				}
+				typeB := strings.TrimSpace(fieldsB[i][cB+1:])
+				typeA := strings.TrimSpace(fieldsA[i][cA+1:])
+				if !IsSafeDorisTypeEvolution(typeB, typeA) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+
 	if p1, okB := parseDorisDatetimePrecision(bt); okB {
 		if p2, okA := parseDorisDatetimePrecision(at); okA {
 			return p2 >= p1

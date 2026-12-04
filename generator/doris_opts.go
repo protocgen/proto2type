@@ -357,74 +357,117 @@ func isValidSQLIdentifier(s string) bool {
 }
 
 // isValidSQLTypeSyntax reports whether s is a safe SQL column type expression
-// matching ^[A-Za-z][A-Za-z0-9_<>, ()]*$ with balanced parentheses/angle brackets,
+// matching ^[A-Za-z][A-Za-z0-9_<>,: ()]*$ with balanced parentheses/angle brackets,
 // numeric-only parenthesized type parameters, commas only inside (...) or <...>,
 // spaces only immediately after commas inside (...) or <...> (preventing injected
-// column constraints like "INT NOT NULL" or "ARRAY<INT NOT NULL>"), and no SQL comments.
+// column constraints like "INT NOT NULL" or "ARRAY<INT NOT NULL>"), colons strictly
+// inside STRUCT<field:TYPE, ...> separating a valid SQL field identifier
+// ([A-Za-z_][A-Za-z0-9_]*) from a valid nested SQL type, and no SQL comments.
 func isValidSQLTypeSyntax(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	firstAlpha := (s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')
-	if !firstAlpha {
-		return false
+	pos, ok := parseSQLTypeSyntax(s, 0)
+	return ok && pos == len(s)
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isSQLIdentCont(c byte) bool {
+	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '_'
+}
+
+// parseSQLFieldIdent parses a SQL field identifier matching ^[A-Za-z_][A-Za-z0-9_]*$
+// starting at pos and returns the index immediately after the identifier.
+func parseSQLFieldIdent(s string, pos int) (int, bool) {
+	if pos >= len(s) {
+		return 0, false
 	}
-	parenDepth := 0
-	angleDepth := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '(':
-			if parenDepth > 0 {
-				return false
+	c := s[pos]
+	if !isASCIIAlpha(c) && c != '_' {
+		return 0, false
+	}
+	pos++
+	for pos < len(s) && isSQLIdentCont(s[pos]) {
+		pos++
+	}
+	return pos, true
+}
+
+// parseSQLTypeSyntax parses a single SQL type expression starting at pos and
+// returns the index immediately after the type expression.
+func parseSQLTypeSyntax(s string, pos int) (int, bool) {
+	if pos >= len(s) || !isASCIIAlpha(s[pos]) {
+		return 0, false
+	}
+	typeStart := pos
+	pos++
+	for pos < len(s) && isSQLIdentCont(s[pos]) {
+		pos++
+	}
+	typeName := s[typeStart:pos]
+	if pos >= len(s) {
+		return pos, true
+	}
+
+	switch s[pos] {
+	case '(':
+		pos++
+		for {
+			if pos >= len(s) || s[pos] < '0' || s[pos] > '9' {
+				return 0, false
 			}
-			parenDepth++
-		case ')':
-			if i > 0 && (s[i-1] == '(' || s[i-1] == ',' || s[i-1] == ' ') {
-				return false
+			for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+				pos++
 			}
-			parenDepth--
-			if parenDepth < 0 {
-				return false
+			if pos >= len(s) {
+				return 0, false
 			}
-		case '<':
-			if parenDepth > 0 {
-				return false
+			if s[pos] == ')' {
+				pos++
+				return pos, true
 			}
-			angleDepth++
-		case '>':
-			if parenDepth > 0 || (i > 0 && (s[i-1] == '<' || s[i-1] == ',' || s[i-1] == ' ')) {
-				return false
+			if s[pos] != ',' {
+				return 0, false
 			}
-			angleDepth--
-			if angleDepth < 0 {
-				return false
-			}
-		case ',':
-			if (parenDepth == 0 && angleDepth == 0) || i == 0 || s[i-1] == '(' || s[i-1] == '<' || s[i-1] == ',' || s[i-1] == ' ' {
-				return false
-			}
-		case ' ':
-			if (parenDepth == 0 && angleDepth == 0) || i == 0 || s[i-1] != ',' {
-				return false
-			}
-		default:
-			if parenDepth > 0 {
-				if c < '0' || c > '9' {
-					return false
-				}
-			} else {
-				ok := (c >= 'a' && c <= 'z') ||
-					(c >= 'A' && c <= 'Z') ||
-					(c >= '0' && c <= '9') ||
-					c == '_'
-				if !ok {
-					return false
-				}
+			pos++
+			if pos < len(s) && s[pos] == ' ' {
+				pos++
 			}
 		}
+	case '<':
+		pos++
+		isStruct := strings.EqualFold(typeName, "STRUCT")
+		for {
+			var ok bool
+			if isStruct {
+				pos, ok = parseSQLFieldIdent(s, pos)
+				if !ok || pos >= len(s) || s[pos] != ':' {
+					return 0, false
+				}
+				pos++
+			}
+			pos, ok = parseSQLTypeSyntax(s, pos)
+			if !ok || pos >= len(s) {
+				return 0, false
+			}
+			if s[pos] == '>' {
+				pos++
+				return pos, true
+			}
+			if s[pos] != ',' {
+				return 0, false
+			}
+			pos++
+			if pos < len(s) && s[pos] == ' ' {
+				pos++
+			}
+		}
+	default:
+		return pos, true
 	}
-	return parenDepth == 0 && angleDepth == 0
 }
 
 // isValidDorisDefaultValue reports whether s is a safe SQL column default value literal

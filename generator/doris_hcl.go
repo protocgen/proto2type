@@ -83,7 +83,7 @@ func resolveDorisColumnDefaultValue(c DorisColumnDescriptor) (string, bool) {
 		if c.DefaultValue != "" {
 			return c.DefaultValue, true
 		}
-		if strings.HasPrefix(upperType, "ARRAY<") && c.ColumnName != "embedding" {
+		if strings.HasPrefix(upperType, "ARRAY<") && !strings.HasPrefix(upperType, "ARRAY<STRUCT<") && c.ColumnName != "embedding" {
 			return "[]", true
 		}
 		if c.ColumnName == "record_status" {
@@ -1809,7 +1809,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tif c.DefaultValue != \"\" {")
 	g.P("\t\t\treturn c.DefaultValue, true")
 	g.P("\t\t}")
-	g.P("\t\tif ", stringsHasPrefix, "(upperType, \"ARRAY<\") && c.ColumnName != \"embedding\" {")
+	g.P("\t\tif ", stringsHasPrefix, "(upperType, \"ARRAY<\") && !", stringsHasPrefix, "(upperType, \"ARRAY<STRUCT<\") && c.ColumnName != \"embedding\" {")
 	g.P("\t\t\treturn \"[]\", true")
 	g.P("\t\t}")
 	g.P("\t\tif c.ColumnName == \"record_status\" {")
