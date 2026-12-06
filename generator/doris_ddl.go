@@ -42,7 +42,8 @@ func (c DorisColumnDescriptor) CanonicalIcebergSpecType() string {
 	if it != "" {
 		return it
 	}
-	dt := strings.ToUpper(strings.TrimSpace(c.DorisType))
+	rawDT := strings.TrimSpace(c.DorisType)
+	dt := strings.ToUpper(rawDT)
 	switch dt {
 	case "DATEV2", "DATE":
 		return "DATE"
@@ -69,8 +70,16 @@ func (c DorisColumnDescriptor) CanonicalIcebergSpecType() string {
 		return "DECIMAL(" + strings.TrimPrefix(dt, "DECIMALV3(")
 	}
 	if strings.HasPrefix(dt, "ARRAY<") && strings.HasSuffix(dt, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "ARRAY<"), ">")
-		return "LIST<" + (DorisColumnDescriptor{DorisType: inner}).CanonicalIcebergSpecType() + ">"
+		rawInner := rawDT[len("ARRAY<") : len(rawDT)-1]
+		return "LIST<" + (DorisColumnDescriptor{DorisType: rawInner}).CanonicalIcebergSpecType() + ">"
+	}
+	if strings.HasPrefix(dt, "STRUCT<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("STRUCT<") : len(rawDT)-1]
+		if converted, ok := convertDorisStructFields(rawInner, func(ft string) string {
+			return (DorisColumnDescriptor{DorisType: ft}).CanonicalIcebergSpecType()
+		}); ok {
+			return converted
+		}
 	}
 	return dt
 }
@@ -107,14 +116,83 @@ type DorisTableDescriptor struct {
 	Columns              []DorisColumnDescriptor
 }
 
+func isDorisArrayStructType(t string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(t)), "ARRAY<STRUCT<")
+}
+
+func splitTopLevelCommaList(s string) []string {
+	var parts []string
+	rest := strings.TrimSpace(s)
+	for rest != "" {
+		head, tail, ok := splitIcebergTopLevelComma(rest)
+		if !ok {
+			parts = append(parts, rest)
+			break
+		}
+		parts = append(parts, head)
+		rest = tail
+	}
+	return parts
+}
+
+func splitDorisStructFieldEntry(part string) (string, string, string, bool) {
+	trimmed := strings.TrimSpace(part)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	if colonIdx := strings.IndexByte(trimmed, ':'); colonIdx > 0 {
+		prefix := strings.TrimSpace(trimmed[:colonIdx])
+		suffix := strings.TrimSpace(trimmed[colonIdx+1:])
+		if prefix != "" && suffix != "" && !strings.ContainsAny(prefix, " \t<(") {
+			return prefix, ":", suffix, true
+		}
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == ' ' || trimmed[i] == '\t' {
+			prefix := strings.TrimSpace(trimmed[:i])
+			suffix := strings.TrimSpace(trimmed[i+1:])
+			if prefix != "" && suffix != "" && !strings.ContainsAny(prefix, "<(:") {
+				return prefix, " ", suffix, true
+			}
+			break
+		}
+	}
+	return "", "", "", false
+}
+
+func convertDorisStructFieldsWithSep(rawInner, sep string, conv func(string) string) (string, bool) {
+	parts := splitTopLevelCommaList(rawInner)
+	if len(parts) == 0 {
+		return "", false
+	}
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		fieldName, origSep, fieldType, ok := splitDorisStructFieldEntry(part)
+		if !ok {
+			return "", false
+		}
+		useSep := sep
+		if useSep == "" {
+			useSep = origSep
+		}
+		out = append(out, fieldName+useSep+conv(fieldType))
+	}
+	return "STRUCT<" + strings.Join(out, ",") + ">", true
+}
+
+func convertDorisStructFields(rawInner string, conv func(string) string) (string, bool) {
+	return convertDorisStructFieldsWithSep(rawInner, ":", conv)
+}
+
 // dorisColumnStarRocksDDLType maps a column's Doris/Iceberg type metadata to the
 // SQL column type used in StarRocks 4.x CREATE TABLE DDL:
 //   - DATEV2 -> DATE
 //   - DATETIMEV2 / DATETIMEV2(p) -> DATETIME
 //   - DECIMALV3(p, s) -> DECIMAL(p, s)
-//   - TEXT -> STRING (and recursively inside ARRAY<T>)
+//   - TEXT -> STRING (and recursively inside ARRAY<T> / MAP<K, V> / STRUCT<...>)
 func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
-	dt := strings.ToUpper(strings.TrimSpace(dorisType))
+	rawDT := strings.TrimSpace(dorisType)
+	dt := strings.ToUpper(rawDT)
 	switch dt {
 	case "DATEV2", "DATE":
 		return "DATE"
@@ -139,14 +217,29 @@ func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
 		return "DECIMAL(" + rest
 	}
 	if strings.HasPrefix(dt, "ARRAY<") && strings.HasSuffix(dt, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "ARRAY<"), ">")
-		return "ARRAY<" + dorisColumnStarRocksDDLType(inner, "") + ">"
+		rawInner := rawDT[len("ARRAY<") : len(rawDT)-1]
+		return "ARRAY<" + dorisColumnStarRocksDDLType(rawInner, "") + ">"
+	}
+	if strings.HasPrefix(dt, "MAP<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("MAP<") : len(rawDT)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
+			return "MAP<" + dorisColumnStarRocksDDLType(k, "") + ", " + dorisColumnStarRocksDDLType(v, "") + ">"
+		}
+	}
+	if strings.HasPrefix(dt, "STRUCT<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("STRUCT<") : len(rawDT)-1]
+		if converted, ok := convertDorisStructFieldsWithSep(rawInner, " ", func(ft string) string {
+			return dorisColumnStarRocksDDLType(ft, "")
+		}); ok {
+			return converted
+		}
 	}
 	if dt != "" {
 		return dt
 	}
 	it := strings.TrimSpace(icebergType)
-	switch strings.ToUpper(it) {
+	upperIT := strings.ToUpper(it)
+	switch upperIT {
 	case "STRING":
 		return "VARCHAR(256)"
 	case "LONG":
@@ -164,7 +257,29 @@ func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
 	case "LIST<LONG>":
 		return "ARRAY<BIGINT>"
 	}
-	return strings.ToUpper(it)
+	if strings.HasPrefix(upperIT, "LIST<") && strings.HasSuffix(upperIT, ">") {
+		rawInner := it[len("LIST<") : len(it)-1]
+		return "ARRAY<" + dorisColumnStarRocksDDLType("", rawInner) + ">"
+	}
+	if strings.HasPrefix(upperIT, "ARRAY<") && strings.HasSuffix(upperIT, ">") {
+		rawInner := it[len("ARRAY<") : len(it)-1]
+		return "ARRAY<" + dorisColumnStarRocksDDLType("", rawInner) + ">"
+	}
+	if strings.HasPrefix(upperIT, "MAP<") && strings.HasSuffix(upperIT, ">") {
+		rawInner := it[len("MAP<") : len(it)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
+			return "MAP<" + dorisColumnStarRocksDDLType("", k) + ", " + dorisColumnStarRocksDDLType("", v) + ">"
+		}
+	}
+	if strings.HasPrefix(upperIT, "STRUCT<") && strings.HasSuffix(upperIT, ">") {
+		rawInner := it[len("STRUCT<") : len(it)-1]
+		if converted, ok := convertDorisStructFieldsWithSep(rawInner, " ", func(ft string) string {
+			return dorisColumnStarRocksDDLType("", ft)
+		}); ok {
+			return converted
+		}
+	}
+	return upperIT
 }
 
 func splitIcebergTopLevelComma(s string) (string, string, bool) {
@@ -199,24 +314,30 @@ func isAbstractIcebergSpecType(upperIT string) bool {
 		"LIST<STRING>", "LIST<FLOAT>", "LIST<DOUBLE>", "LIST<INT>", "LIST<LONG>", "LIST<BOOLEAN>":
 		return true
 	}
-	return false
+	return strings.HasPrefix(upperIT, "LIST<STRUCT<") && strings.HasSuffix(upperIT, ">")
 }
 
 // dorisColumnIcebergElementDDLType normalizes a nested element type inside an
-// Iceberg ARRAY<...> or MAP<k, v> definition without re-converting concrete "STRING"
-// element types into VARCHAR(256).
+// Iceberg ARRAY<...>, MAP<k, v>, or STRUCT<...> definition without re-converting
+// concrete "STRING" element types into VARCHAR(256) and preserving STRUCT field names.
 func dorisColumnIcebergElementDDLType(elem string) string {
-	e := strings.ToUpper(strings.TrimSpace(elem))
-	if e == "STRING" {
+	trimmed := strings.TrimSpace(elem)
+	upper := strings.ToUpper(trimmed)
+	if upper == "STRING" {
 		return "STRING"
 	}
-	return dorisColumnIcebergDDLType("", e)
+	if strings.HasPrefix(upper, "LIST<") && strings.HasSuffix(upper, ">") {
+		rawInner := trimmed[len("LIST<") : len(trimmed)-1]
+		return "ARRAY<" + dorisColumnIcebergElementDDLType(rawInner) + ">"
+	}
+	return dorisColumnIcebergDDLType("", trimmed)
 }
 
 // dorisColumnIcebergDDLType maps a column's Doris/Iceberg type metadata to the
 // SQL column type used in Doris's Iceberg catalog CREATE TABLE DDL.
 func dorisColumnIcebergDDLType(dorisType, icebergType string) string {
-	dt := strings.ToUpper(strings.TrimSpace(dorisType))
+	rawDT := strings.TrimSpace(dorisType)
+	dt := strings.ToUpper(rawDT)
 	it := strings.TrimSpace(icebergType)
 	upperIT := strings.ToUpper(it)
 	if upperIT != "" && (dt == "" || !isAbstractIcebergSpecType(upperIT)) {
@@ -264,17 +385,23 @@ func dorisColumnIcebergDDLType(dorisType, icebergType string) string {
 			return "DECIMAL(" + rest
 		}
 		if strings.HasPrefix(upperIT, "ARRAY<") && strings.HasSuffix(upperIT, ">") {
-			inner := strings.TrimSuffix(strings.TrimPrefix(upperIT, "ARRAY<"), ">")
-			return "ARRAY<" + dorisColumnIcebergElementDDLType(inner) + ">"
+			rawInner := it[len("ARRAY<") : len(it)-1]
+			return "ARRAY<" + dorisColumnIcebergElementDDLType(rawInner) + ">"
 		}
 		if strings.HasPrefix(upperIT, "LIST<") && strings.HasSuffix(upperIT, ">") {
-			inner := strings.TrimSuffix(strings.TrimPrefix(upperIT, "LIST<"), ">")
-			return "ARRAY<" + dorisColumnIcebergElementDDLType(inner) + ">"
+			rawInner := it[len("LIST<") : len(it)-1]
+			return "ARRAY<" + dorisColumnIcebergElementDDLType(rawInner) + ">"
 		}
 		if strings.HasPrefix(upperIT, "MAP<") && strings.HasSuffix(upperIT, ">") {
-			inner := strings.TrimSuffix(strings.TrimPrefix(upperIT, "MAP<"), ">")
-			if k, v, ok := splitIcebergTopLevelComma(inner); ok {
+			rawInner := it[len("MAP<") : len(it)-1]
+			if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
 				return "MAP<" + dorisColumnIcebergElementDDLType(k) + ", " + dorisColumnIcebergElementDDLType(v) + ">"
+			}
+		}
+		if strings.HasPrefix(upperIT, "STRUCT<") && strings.HasSuffix(upperIT, ">") {
+			rawInner := it[len("STRUCT<") : len(it)-1]
+			if converted, ok := convertDorisStructFields(rawInner, dorisColumnIcebergElementDDLType); ok {
+				return converted
 			}
 		}
 		return upperIT
@@ -307,17 +434,25 @@ func dorisColumnIcebergDDLType(dorisType, icebergType string) string {
 		return "DECIMAL(" + rest
 	}
 	if strings.HasPrefix(dt, "ARRAY<") && strings.HasSuffix(dt, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "ARRAY<"), ">")
-		return "ARRAY<" + dorisColumnIcebergDDLType(inner, "") + ">"
+		rawInner := rawDT[len("ARRAY<") : len(rawDT)-1]
+		return "ARRAY<" + dorisColumnIcebergDDLType(rawInner, "") + ">"
 	}
 	if strings.HasPrefix(dt, "LIST<") && strings.HasSuffix(dt, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "LIST<"), ">")
-		return "ARRAY<" + dorisColumnIcebergDDLType(inner, "") + ">"
+		rawInner := rawDT[len("LIST<") : len(rawDT)-1]
+		return "ARRAY<" + dorisColumnIcebergDDLType(rawInner, "") + ">"
 	}
 	if strings.HasPrefix(dt, "MAP<") && strings.HasSuffix(dt, ">") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "MAP<"), ">")
-		if k, v, ok := splitIcebergTopLevelComma(inner); ok {
+		rawInner := rawDT[len("MAP<") : len(rawDT)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
 			return "MAP<" + dorisColumnIcebergDDLType(k, "") + ", " + dorisColumnIcebergDDLType(v, "") + ">"
+		}
+	}
+	if strings.HasPrefix(dt, "STRUCT<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("STRUCT<") : len(rawDT)-1]
+		if converted, ok := convertDorisStructFields(rawInner, func(ft string) string {
+			return dorisColumnIcebergDDLType(ft, "")
+		}); ok {
+			return converted
 		}
 	}
 	return dt
@@ -398,7 +533,7 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 		if c.IcebergType != "" && !isValidSQLTypeSyntax(c.IcebergType) {
 			return false
 		}
-		if c.DefaultValue != "" && !isValidDorisDefaultValue(c.DefaultValue) {
+		if c.DefaultValue != "" && (!isValidDorisDefaultValue(c.DefaultValue) || isDorisArrayStructType(c.DorisType)) {
 			return false
 		}
 		colSet[c.ColumnName] = true
@@ -656,6 +791,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 			upperType := strings.ToUpper(strings.TrimSpace(c.DorisType))
 			if c.DefaultValue != "" {
 				line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
+			} else if isDorisArrayStructType(upperType) {
 			} else if strings.HasPrefix(upperType, "ARRAY<") && c.ColumnName != "embedding" {
 				line += ` DEFAULT "[]"`
 			} else if c.ColumnName == "record_status" {
@@ -922,6 +1058,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 			line += " NOT NULL"
 			if c.DefaultValue != "" {
 				line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
+			} else if isDorisArrayStructType(srType) {
 			} else if strings.HasPrefix(srType, "ARRAY<") && c.ColumnName != "embedding" {
 				line += ` DEFAULT "[]"`
 			} else if c.ColumnName == "record_status" {

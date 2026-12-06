@@ -310,8 +310,20 @@ func dorisSharedRuntimeSymbolOwners(hasDateHelpers bool) map[string]string {
 		"BuildStarRocksSchemaMigrationSQL",
 		"BuildIcebergSchemaMigrationSQL",
 		"IsSafeDorisTypeEvolution",
+		"IsSafeIcebergTypeEvolution",
 		"NewDorisValueScanner",
 		"dorisSplitIcebergTopLevelComma",
+		"dorisSplitTopLevelCommaList",
+		"dorisSplitStructFieldEntry",
+		"dorisConvertStructFieldsWithSep",
+		"dorisConvertStructFields",
+		"dorisNormalizeSQLTypeExprCase",
+		"dorisNormalizeListPrefix",
+		"isSafeDorisStructInnerEvolution",
+		"isSafeDorisStructFieldValueEvolution",
+		"dorisStructArrayValuer",
+		"dorisDecodeStructArrayJSON",
+		"isDorisArrayStructType",
 		"isDorisAbstractIcebergSpecType",
 		"dorisColumnIcebergElementDDLType",
 		"dorisColumnIcebergDDLType",
@@ -525,6 +537,10 @@ func messageHasDorisColumnOptions(msg *protogen.Message, visited map[protoreflec
 	return false
 }
 
+func isDorisArrayStructMeta(colMeta *DorisColumnMetaIR) bool {
+	return colMeta != nil && isDorisArrayStructType(colMeta.DorisType)
+}
+
 // buildDorisTableIR constructs the flattened column list and DorisTableDescriptor for msg.
 func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Options) (*dorisTableIR, error) {
 	if meta.StorageVaultName == "" && opts != nil && opts.DorisStorageVault != "" {
@@ -566,7 +582,8 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		if hasAnnotatedCols && (cm == nil || cm.isEmpty()) {
 			continue
 		}
-		if f.Desc.IsMap() || (f.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(f) && !isWellKnownDate(f)) {
+		isAnnotatedArrayStruct := f.Desc.IsList() && !f.Desc.IsMap() && f.Desc.Kind() == protoreflect.MessageKind && isDorisArrayStructMeta(cm)
+		if !isAnnotatedArrayStruct && (f.Desc.IsMap() || (f.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(f) && !isWellKnownDate(f))) {
 			continue
 		}
 		rootGoNames[toPascalCase(string(f.Desc.Name()))] = true
@@ -628,8 +645,14 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 			}
 
 			// Even on a table message without column_meta annotations, skip unannotated
-			// map or non-WKT message fields. If explicitly annotated for Doris/Iceberg without inline_nested, return an error.
-			if field.Desc.IsMap() || (field.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(field) && !isWellKnownDate(field)) {
+			// map or non-WKT message fields. Allow repeated message fields explicitly annotated
+			// with doris_type starting with ARRAY<STRUCT<; reject all other annotated message/map
+			// fields without inline_nested.
+			isAnnotatedArrayStruct := field.Desc.IsList() &&
+				!field.Desc.IsMap() &&
+				field.Desc.Kind() == protoreflect.MessageKind &&
+				isDorisArrayStructMeta(colMeta)
+			if !isAnnotatedArrayStruct && (field.Desc.IsMap() || (field.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(field) && !isWellKnownDate(field))) {
 				if colMeta != nil && !colMeta.isEmpty() {
 					return fmt.Errorf("field %s: message or map field cannot be a Doris column without inline_nested", field.Desc.FullName())
 				}
@@ -938,6 +961,9 @@ func buildDorisColumnIR(
 	if colMeta.DefaultValue != "" && !isValidDorisDefaultValue(colMeta.DefaultValue) {
 		return nil, fmt.Errorf("field %s: invalid default_value %q", field.Desc.FullName(), colMeta.DefaultValue)
 	}
+	if (colMeta.DefaultValue != "" || colMeta.HasDefaultValue) && isDorisArrayStructMeta(colMeta) {
+		return nil, fmt.Errorf("field %s: default_value is forbidden on ARRAY<STRUCT<...>> column %q", field.Desc.FullName(), colName)
+	}
 
 	isConflict := func(name string) bool {
 		return usedGoNames[name] || (len(chain) > 0 && rootGoNames[name])
@@ -1031,6 +1057,15 @@ func buildDorisColumnIR(
 		case protoreflect.BoolKind:
 			goFieldType = "DorisBoolArray"
 			arrayKind = "bool"
+		case protoreflect.MessageKind:
+			if field.Message == nil || !isDorisArrayStructType(dorisType) {
+				return nil, fmt.Errorf("field %s: unsupported repeated message field for Doris backend without ARRAY<STRUCT<...>>", field.Desc.FullName())
+			}
+			if err := validateDorisArrayStructProtoShape(field, dorisType); err != nil {
+				return nil, err
+			}
+			goFieldType = "[]*" + field.Message.GoIdent.GoName
+			arrayKind = "struct"
 		default:
 			return nil, fmt.Errorf("field %s: unsupported repeated field kind %v for Doris backend", field.Desc.FullName(), field.Desc.Kind())
 		}
@@ -1319,6 +1354,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	stringsEqualFold := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "EqualFold"})
 	stringsHasPrefix := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "HasPrefix"})
 	stringsHasSuffix := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "HasSuffix"})
+	stringsIndexByte := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "IndexByte"})
 	stringsJoin := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "Join"})
 	stringsReplaceAll := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "ReplaceAll"})
 	stringsSplit := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "Split"})
@@ -1942,7 +1978,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif it != \"\" {")
 	g.P("\t\treturn it")
 	g.P("\t}")
-	g.P("\tdt := ", stringsToUpper, "(", stringsTrimSpace, "(c.DorisType))")
+	g.P("\trawDT := ", stringsTrimSpace, "(c.DorisType)")
+	g.P("\tdt := ", stringsToUpper, "(rawDT)")
 	g.P("\tswitch dt {")
 	g.P("\tcase \"DATEV2\", \"DATE\":")
 	g.P("\t\treturn \"DATE\"")
@@ -1969,8 +2006,16 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"DECIMAL(\" + ", stringsTrimPrefix, "(dt, \"DECIMALV3(\")")
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"ARRAY<\") && ", stringsHasSuffix, "(dt, \">\") {")
-	g.P("\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(dt, \"ARRAY<\"), \">\")")
-	g.P("\t\treturn \"LIST<\" + (DorisColumnDescriptor{DorisType: inner}).CanonicalIcebergSpecType() + \">\"")
+	g.P("\t\trawInner := rawDT[len(\"ARRAY<\") : len(rawDT)-1]")
+	g.P("\t\treturn \"LIST<\" + (DorisColumnDescriptor{DorisType: rawInner}).CanonicalIcebergSpecType() + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(dt, \"STRUCT<\") && ", stringsHasSuffix, "(dt, \">\") {")
+	g.P("\t\trawInner := rawDT[len(\"STRUCT<\") : len(rawDT)-1]")
+	g.P("\t\tif converted, ok := dorisConvertStructFields(rawInner, func(ft string) string {")
+	g.P("\t\t\treturn (DorisColumnDescriptor{DorisType: ft}).CanonicalIcebergSpecType()")
+	g.P("\t\t}); ok {")
+	g.P("\t\t\treturn converted")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\treturn dt")
 	g.P("}")
@@ -2047,63 +2092,113 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif len(s) == 0 {")
 	g.P("\t\treturn false")
 	g.P("\t}")
-	g.P("\tfirstAlpha := (s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')")
-	g.P("\tif !firstAlpha {")
-	g.P("\t\treturn false")
+	g.P("\tparseIdent := func(pos int) (int, bool) {")
+	g.P("\t\tif pos >= len(s) {")
+	g.P("\t\t\treturn 0, false")
+	g.P("\t\t}")
+	g.P("\t\tc := s[pos]")
+	g.P("\t\tif !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {")
+	g.P("\t\t\treturn 0, false")
+	g.P("\t\t}")
+	g.P("\t\tpos++")
+	g.P("\t\tfor pos < len(s) {")
+	g.P("\t\t\tc = s[pos]")
+	g.P("\t\t\tif !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {")
+	g.P("\t\t\t\tbreak")
+	g.P("\t\t\t}")
+	g.P("\t\t\tpos++")
+	g.P("\t\t}")
+	g.P("\t\treturn pos, true")
 	g.P("\t}")
-	g.P("\tparenDepth := 0")
-	g.P("\tangleDepth := 0")
-	g.P("\tfor i := 0; i < len(s); i++ {")
-	g.P("\t\tc := s[i]")
-	g.P("\t\tswitch c {")
+	g.P("\tvar parseType func(pos int) (int, bool)")
+	g.P("\tparseType = func(pos int) (int, bool) {")
+	g.P("\t\tif pos >= len(s) {")
+	g.P("\t\t\treturn 0, false")
+	g.P("\t\t}")
+	g.P("\t\tc := s[pos]")
+	g.P("\t\tif !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {")
+	g.P("\t\t\treturn 0, false")
+	g.P("\t\t}")
+	g.P("\t\ttypeStart := pos")
+	g.P("\t\tpos++")
+	g.P("\t\tfor pos < len(s) {")
+	g.P("\t\t\tc = s[pos]")
+	g.P("\t\t\tif !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {")
+	g.P("\t\t\t\tbreak")
+	g.P("\t\t\t}")
+	g.P("\t\t\tpos++")
+	g.P("\t\t}")
+	g.P("\t\ttypeName := s[typeStart:pos]")
+	g.P("\t\tif pos >= len(s) {")
+	g.P("\t\t\treturn pos, true")
+	g.P("\t\t}")
+	g.P("\t\tswitch s[pos] {")
 	g.P("\t\tcase '(':")
-	g.P("\t\t\tif parenDepth > 0 {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\t\tparenDepth++")
-	g.P("\t\tcase ')':")
-	g.P("\t\t\tif i > 0 && (s[i-1] == '(' || s[i-1] == ',' || s[i-1] == ' ') {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\t\tparenDepth--")
-	g.P("\t\t\tif parenDepth < 0 {")
-	g.P("\t\t\t\treturn false")
+	g.P("\t\t\tpos++")
+	g.P("\t\t\tfor {")
+	g.P("\t\t\t\tif pos >= len(s) || s[pos] < '0' || s[pos] > '9' {")
+	g.P("\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tfor pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif pos >= len(s) {")
+	g.P("\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif s[pos] == ')' {")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t\treturn pos, true")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif s[pos] != ',' {")
+	g.P("\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tpos++")
+	g.P("\t\t\t\tif pos < len(s) && s[pos] == ' ' {")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\tcase '<':")
-	g.P("\t\t\tif parenDepth > 0 {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\t\tangleDepth++")
-	g.P("\t\tcase '>':")
-	g.P("\t\t\tif parenDepth > 0 || (i > 0 && (s[i-1] == '<' || s[i-1] == ',' || s[i-1] == ' ')) {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\t\tangleDepth--")
-	g.P("\t\t\tif angleDepth < 0 {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\tcase ',':")
-	g.P("\t\t\tif (parenDepth == 0 && angleDepth == 0) || i == 0 || s[i-1] == '(' || s[i-1] == '<' || s[i-1] == ',' || s[i-1] == ' ' {")
-	g.P("\t\t\t\treturn false")
-	g.P("\t\t\t}")
-	g.P("\t\tcase ' ':")
-	g.P("\t\t\tif (parenDepth == 0 && angleDepth == 0) || i == 0 || s[i-1] != ',' {")
-	g.P("\t\t\t\treturn false")
+	g.P("\t\t\tpos++")
+	g.P("\t\t\tupperType := ", stringsToUpper, "(typeName)")
+	g.P("\t\t\tisStruct := upperType == \"STRUCT\"")
+	g.P("\t\t\tisSingleArg := upperType == \"ARRAY\" || upperType == \"LIST\"")
+	g.P("\t\t\tisMap := upperType == \"MAP\"")
+	g.P("\t\t\targCount := 0")
+	g.P("\t\t\tfor {")
+	g.P("\t\t\t\tvar ok bool")
+	g.P("\t\t\t\tif isStruct {")
+	g.P("\t\t\t\t\tpos, ok = parseIdent(pos)")
+	g.P("\t\t\t\t\tif !ok || pos >= len(s) || s[pos] != ':' {")
+	g.P("\t\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tpos, ok = parseType(pos)")
+	g.P("\t\t\t\tif !ok || pos >= len(s) {")
+	g.P("\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\targCount++")
+	g.P("\t\t\t\tif s[pos] == '>' {")
+	g.P("\t\t\t\t\tif isMap && argCount != 2 {")
+	g.P("\t\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t\treturn pos, true")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif s[pos] != ',' || isSingleArg || (isMap && argCount >= 2) {")
+	g.P("\t\t\t\t\treturn 0, false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tpos++")
+	g.P("\t\t\t\tif pos < len(s) && s[pos] == ' ' {")
+	g.P("\t\t\t\t\tpos++")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\tdefault:")
-	g.P("\t\t\tif parenDepth > 0 {")
-	g.P("\t\t\t\tif c < '0' || c > '9' {")
-	g.P("\t\t\t\t\treturn false")
-	g.P("\t\t\t\t}")
-	g.P("\t\t\t} else {")
-	g.P("\t\t\t\tok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'")
-	g.P("\t\t\t\tif !ok {")
-	g.P("\t\t\t\t\treturn false")
-	g.P("\t\t\t\t}")
-	g.P("\t\t\t}")
+	g.P("\t\t\treturn pos, true")
 	g.P("\t\t}")
 	g.P("\t}")
-	g.P("\treturn parenDepth == 0 && angleDepth == 0")
+	g.P("\tpos, ok := parseType(0)")
+	g.P("\treturn ok && pos == len(s)")
 	g.P("}")
 	g.P()
 
@@ -2251,7 +2346,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif c.IcebergType != \"\" && !isValidDorisSQLTypeSyntax(c.IcebergType) {")
 	g.P("\t\t\treturn false")
 	g.P("\t\t}")
-	g.P("\t\tif c.DefaultValue != \"\" && !isValidDorisDefaultValue(c.DefaultValue) {")
+	g.P("\t\tif c.DefaultValue != \"\" && (!isValidDorisDefaultValue(c.DefaultValue) || isDorisArrayStructType(c.DorisType)) {")
 	g.P("\t\t\treturn false")
 	g.P("\t\t}")
 	g.P("\t\tcolSet[c.ColumnName] = true")
@@ -2365,25 +2460,101 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\treturn \"\", \"\", false")
 	g.P("}")
 	g.P()
+	g.P("func isDorisArrayStructType(t string) bool {")
+	g.P("\treturn ", stringsHasPrefix, "(", stringsToUpper, "(", stringsTrimSpace, "(t)), \"ARRAY<STRUCT<\")")
+	g.P("}")
+	g.P()
+	g.P("func dorisSplitTopLevelCommaList(s string) []string {")
+	g.P("\tvar parts []string")
+	g.P("\trest := ", stringsTrimSpace, "(s)")
+	g.P("\tfor rest != \"\" {")
+	g.P("\t\thead, tail, ok := dorisSplitIcebergTopLevelComma(rest)")
+	g.P("\t\tif !ok {")
+	g.P("\t\t\tparts = append(parts, rest)")
+	g.P("\t\t\tbreak")
+	g.P("\t\t}")
+	g.P("\t\tparts = append(parts, head)")
+	g.P("\t\trest = tail")
+	g.P("\t}")
+	g.P("\treturn parts")
+	g.P("}")
+	g.P()
+	g.P("func dorisSplitStructFieldEntry(part string) (string, string, string, bool) {")
+	g.P("\ttrimmed := ", stringsTrimSpace, "(part)")
+	g.P("\tif trimmed == \"\" {")
+	g.P("\t\treturn \"\", \"\", \"\", false")
+	g.P("\t}")
+	g.P("\tif colonIdx := ", stringsIndexByte, "(trimmed, ':'); colonIdx > 0 {")
+	g.P("\t\tprefix := ", stringsTrimSpace, "(trimmed[:colonIdx])")
+	g.P("\t\tsuffix := ", stringsTrimSpace, "(trimmed[colonIdx+1:])")
+	g.P("\t\tif prefix != \"\" && suffix != \"\" && !", g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "ContainsAny"}), "(prefix, \" \\t<(\") {")
+	g.P("\t\t\treturn prefix, \":\", suffix, true")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tfor i := 0; i < len(trimmed); i++ {")
+	g.P("\t\tif trimmed[i] == ' ' || trimmed[i] == '\\t' {")
+	g.P("\t\t\tprefix := ", stringsTrimSpace, "(trimmed[:i])")
+	g.P("\t\t\tsuffix := ", stringsTrimSpace, "(trimmed[i+1:])")
+	g.P("\t\t\tif prefix != \"\" && suffix != \"\" && !", g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "ContainsAny"}), "(prefix, \"<(:\") {")
+	g.P("\t\t\t\treturn prefix, \" \", suffix, true")
+	g.P("\t\t\t}")
+	g.P("\t\t\tbreak")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn \"\", \"\", \"\", false")
+	g.P("}")
+	g.P()
+
+	g.P("func dorisConvertStructFieldsWithSep(rawInner, sep string, conv func(string) string) (string, bool) {")
+	g.P("\tparts := dorisSplitTopLevelCommaList(rawInner)")
+	g.P("\tif len(parts) == 0 {")
+	g.P("\t\treturn \"\", false")
+	g.P("\t}")
+	g.P("\tout := make([]string, 0, len(parts))")
+	g.P("\tfor _, part := range parts {")
+	g.P("\t\tfieldName, origSep, fieldType, ok := dorisSplitStructFieldEntry(part)")
+	g.P("\t\tif !ok {")
+	g.P("\t\t\treturn \"\", false")
+	g.P("\t\t}")
+	g.P("\t\tuseSep := sep")
+	g.P("\t\tif useSep == \"\" {")
+	g.P("\t\t\tuseSep = origSep")
+	g.P("\t\t}")
+	g.P("\t\tout = append(out, fieldName+useSep+conv(fieldType))")
+	g.P("\t}")
+	g.P("\treturn \"STRUCT<\" + ", stringsJoin, "(out, \",\") + \">\", true")
+	g.P("}")
+	g.P()
+
+	g.P("func dorisConvertStructFields(rawInner string, conv func(string) string) (string, bool) {")
+	g.P("\treturn dorisConvertStructFieldsWithSep(rawInner, \":\", conv)")
+	g.P("}")
+	g.P()
 	g.P("func isDorisAbstractIcebergSpecType(upperIT string) bool {")
 	g.P("\tswitch upperIT {")
 	g.P("\tcase \"STRING\", \"LONG\", \"TIMESTAMPTZ\", \"TIMESTAMP\", \"BINARY\",")
 	g.P("\t\t\"LIST<STRING>\", \"LIST<FLOAT>\", \"LIST<DOUBLE>\", \"LIST<INT>\", \"LIST<LONG>\", \"LIST<BOOLEAN>\":")
 	g.P("\t\treturn true")
 	g.P("\t}")
-	g.P("\treturn false")
+	g.P("\treturn ", stringsHasPrefix, "(upperIT, \"LIST<STRUCT<\") && ", stringsHasSuffix, "(upperIT, \">\")")
 	g.P("}")
 	g.P()
 	g.P("func dorisColumnIcebergElementDDLType(elem string) string {")
-	g.P("\te := ", stringsToUpper, "(", stringsTrimSpace, "(elem))")
-	g.P("\tif e == \"STRING\" {")
+	g.P("\ttrimmed := ", stringsTrimSpace, "(elem)")
+	g.P("\tupper := ", stringsToUpper, "(trimmed)")
+	g.P("\tif upper == \"STRING\" {")
 	g.P("\t\treturn \"STRING\"")
 	g.P("\t}")
-	g.P("\treturn dorisColumnIcebergDDLType(\"\", e)")
+	g.P("\tif ", stringsHasPrefix, "(upper, \"LIST<\") && ", stringsHasSuffix, "(upper, \">\") {")
+	g.P("\t\trawInner := trimmed[len(\"LIST<\") : len(trimmed)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnIcebergElementDDLType(rawInner) + \">\"")
+	g.P("\t}")
+	g.P("\treturn dorisColumnIcebergDDLType(\"\", trimmed)")
 	g.P("}")
 	g.P()
 	g.P("func dorisColumnIcebergDDLType(dorisType, icebergType string) string {")
-	g.P("\tdt := ", stringsToUpper, "(", stringsTrimSpace, "(dorisType))")
+	g.P("\trawDT := ", stringsTrimSpace, "(dorisType)")
+	g.P("\tdt := ", stringsToUpper, "(rawDT)")
 	g.P("\tit := ", stringsTrimSpace, "(icebergType)")
 	g.P("\tupperIT := ", stringsToUpper, "(it)")
 	g.P("\tif upperIT != \"\" && (dt == \"\" || !isDorisAbstractIcebergSpecType(upperIT)) {")
@@ -2431,17 +2602,23 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\treturn \"DECIMAL(\" + rest")
 	g.P("\t\t}")
 	g.P("\t\tif ", stringsHasPrefix, "(upperIT, \"ARRAY<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
-	g.P("\t\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(upperIT, \"ARRAY<\"), \">\")")
-	g.P("\t\t\treturn \"ARRAY<\" + dorisColumnIcebergElementDDLType(inner) + \">\"")
+	g.P("\t\t\trawInner := it[len(\"ARRAY<\") : len(it)-1]")
+	g.P("\t\t\treturn \"ARRAY<\" + dorisColumnIcebergElementDDLType(rawInner) + \">\"")
 	g.P("\t\t}")
 	g.P("\t\tif ", stringsHasPrefix, "(upperIT, \"LIST<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
-	g.P("\t\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(upperIT, \"LIST<\"), \">\")")
-	g.P("\t\t\treturn \"ARRAY<\" + dorisColumnIcebergElementDDLType(inner) + \">\"")
+	g.P("\t\t\trawInner := it[len(\"LIST<\") : len(it)-1]")
+	g.P("\t\t\treturn \"ARRAY<\" + dorisColumnIcebergElementDDLType(rawInner) + \">\"")
 	g.P("\t\t}")
 	g.P("\t\tif ", stringsHasPrefix, "(upperIT, \"MAP<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
-	g.P("\t\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(upperIT, \"MAP<\"), \">\")")
-	g.P("\t\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(inner); ok {")
+	g.P("\t\t\trawInner := it[len(\"MAP<\") : len(it)-1]")
+	g.P("\t\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(rawInner); ok {")
 	g.P("\t\t\t\treturn \"MAP<\" + dorisColumnIcebergElementDDLType(k) + \", \" + dorisColumnIcebergElementDDLType(v) + \">\"")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\tif ", stringsHasPrefix, "(upperIT, \"STRUCT<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
+	g.P("\t\t\trawInner := it[len(\"STRUCT<\") : len(it)-1]")
+	g.P("\t\t\tif converted, ok := dorisConvertStructFields(rawInner, dorisColumnIcebergElementDDLType); ok {")
+	g.P("\t\t\t\treturn converted")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\treturn upperIT")
@@ -2474,17 +2651,25 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"DECIMAL(\" + rest")
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"ARRAY<\") && ", stringsHasSuffix, "(dt, \">\") {")
-	g.P("\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(dt, \"ARRAY<\"), \">\")")
-	g.P("\t\treturn \"ARRAY<\" + dorisColumnIcebergDDLType(inner, \"\") + \">\"")
+	g.P("\t\trawInner := rawDT[len(\"ARRAY<\") : len(rawDT)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnIcebergDDLType(rawInner, \"\") + \">\"")
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"LIST<\") && ", stringsHasSuffix, "(dt, \">\") {")
-	g.P("\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(dt, \"LIST<\"), \">\")")
-	g.P("\t\treturn \"ARRAY<\" + dorisColumnIcebergDDLType(inner, \"\") + \">\"")
+	g.P("\t\trawInner := rawDT[len(\"LIST<\") : len(rawDT)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnIcebergDDLType(rawInner, \"\") + \">\"")
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"MAP<\") && ", stringsHasSuffix, "(dt, \">\") {")
-	g.P("\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(dt, \"MAP<\"), \">\")")
-	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(inner); ok {")
+	g.P("\t\trawInner := rawDT[len(\"MAP<\") : len(rawDT)-1]")
+	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(rawInner); ok {")
 	g.P("\t\t\treturn \"MAP<\" + dorisColumnIcebergDDLType(k, \"\") + \", \" + dorisColumnIcebergDDLType(v, \"\") + \">\"")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(dt, \"STRUCT<\") && ", stringsHasSuffix, "(dt, \">\") {")
+	g.P("\t\trawInner := rawDT[len(\"STRUCT<\") : len(rawDT)-1]")
+	g.P("\t\tif converted, ok := dorisConvertStructFields(rawInner, func(ft string) string {")
+	g.P("\t\t\treturn dorisColumnIcebergDDLType(ft, \"\")")
+	g.P("\t\t}); ok {")
+	g.P("\t\t\treturn converted")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\treturn dt")
@@ -2511,7 +2696,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P()
 
 	g.P("func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {")
-	g.P("\tdt := ", stringsToUpper, "(", stringsTrimSpace, "(dorisType))")
+	g.P("\trawDT := ", stringsTrimSpace, "(dorisType)")
+	g.P("\tdt := ", stringsToUpper, "(rawDT)")
 	g.P("\tswitch dt {")
 	g.P("\tcase \"DATEV2\", \"DATE\":")
 	g.P("\t\treturn \"DATE\"")
@@ -2536,14 +2722,29 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"DECIMAL(\" + rest")
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"ARRAY<\") && ", stringsHasSuffix, "(dt, \">\") {")
-	g.P("\t\tinner := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(dt, \"ARRAY<\"), \">\")")
-	g.P("\t\treturn \"ARRAY<\" + dorisColumnStarRocksDDLType(inner, \"\") + \">\"")
+	g.P("\t\trawInner := rawDT[len(\"ARRAY<\") : len(rawDT)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnStarRocksDDLType(rawInner, \"\") + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(dt, \"MAP<\") && ", stringsHasSuffix, "(dt, \">\") {")
+	g.P("\t\trawInner := rawDT[len(\"MAP<\") : len(rawDT)-1]")
+	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(rawInner); ok {")
+	g.P("\t\t\treturn \"MAP<\" + dorisColumnStarRocksDDLType(k, \"\") + \", \" + dorisColumnStarRocksDDLType(v, \"\") + \">\"")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(dt, \"STRUCT<\") && ", stringsHasSuffix, "(dt, \">\") {")
+	g.P("\t\trawInner := rawDT[len(\"STRUCT<\") : len(rawDT)-1]")
+	g.P("\t\tif converted, ok := dorisConvertStructFieldsWithSep(rawInner, \" \", func(ft string) string {")
+	g.P("\t\t\treturn dorisColumnStarRocksDDLType(ft, \"\")")
+	g.P("\t\t}); ok {")
+	g.P("\t\t\treturn converted")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif dt != \"\" {")
 	g.P("\t\treturn dt")
 	g.P("\t}")
 	g.P("\tit := ", stringsTrimSpace, "(icebergType)")
-	g.P("\tswitch ", stringsToUpper, "(it) {")
+	g.P("\tupperIT := ", stringsToUpper, "(it)")
+	g.P("\tswitch upperIT {")
 	g.P("\tcase \"STRING\":")
 	g.P("\t\treturn \"VARCHAR(256)\"")
 	g.P("\tcase \"LONG\":")
@@ -2561,7 +2762,29 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tcase \"LIST<LONG>\":")
 	g.P("\t\treturn \"ARRAY<BIGINT>\"")
 	g.P("\t}")
-	g.P("\treturn ", stringsToUpper, "(it)")
+	g.P("\tif ", stringsHasPrefix, "(upperIT, \"LIST<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
+	g.P("\t\trawInner := it[len(\"LIST<\") : len(it)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnStarRocksDDLType(\"\", rawInner) + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upperIT, \"ARRAY<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
+	g.P("\t\trawInner := it[len(\"ARRAY<\") : len(it)-1]")
+	g.P("\t\treturn \"ARRAY<\" + dorisColumnStarRocksDDLType(\"\", rawInner) + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upperIT, \"MAP<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
+	g.P("\t\trawInner := it[len(\"MAP<\") : len(it)-1]")
+	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(rawInner); ok {")
+	g.P("\t\t\treturn \"MAP<\" + dorisColumnStarRocksDDLType(\"\", k) + \", \" + dorisColumnStarRocksDDLType(\"\", v) + \">\"")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upperIT, \"STRUCT<\") && ", stringsHasSuffix, "(upperIT, \">\") {")
+	g.P("\t\trawInner := it[len(\"STRUCT<\") : len(it)-1]")
+	g.P("\t\tif converted, ok := dorisConvertStructFieldsWithSep(rawInner, \" \", func(ft string) string {")
+	g.P("\t\t\treturn dorisColumnStarRocksDDLType(\"\", ft)")
+	g.P("\t\t}); ok {")
+	g.P("\t\t\treturn converted")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn upperIT")
 	g.P("}")
 	g.P()
 
@@ -2658,6 +2881,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\tupperType := ", stringsToUpper, "(", stringsTrimSpace, "(c.DorisType))")
 	g.P("\t\t\tif c.DefaultValue != \"\" {")
 	g.P("\t\t\t\tline += ", fmtSprintf, "(\" DEFAULT %q\", c.DefaultValue)")
+	g.P("\t\t\t} else if isDorisArrayStructType(upperType) {")
 	g.P("\t\t\t} else if ", stringsHasPrefix, "(upperType, \"ARRAY<\") && c.ColumnName != \"embedding\" {")
 	g.P("\t\t\t\tline += ` DEFAULT \"[]\"`")
 	g.P("\t\t\t} else if c.ColumnName == \"record_status\" {")
@@ -2903,6 +3127,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\tline += \" NOT NULL\"")
 	g.P("\t\t\tif c.DefaultValue != \"\" {")
 	g.P("\t\t\t\tline += ", fmtSprintf, "(\" DEFAULT %q\", c.DefaultValue)")
+	g.P("\t\t\t} else if isDorisArrayStructType(srType) {")
 	g.P("\t\t\t} else if ", stringsHasPrefix, "(srType, \"ARRAY<\") && c.ColumnName != \"embedding\" {")
 	g.P("\t\t\t\tline += ` DEFAULT \"[]\"`")
 	g.P("\t\t\t} else if c.ColumnName == \"record_status\" {")
@@ -3322,11 +3547,21 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tbeforeType := ", stringsTrimSpace, "(bc.DorisType)")
 	g.P("\t\tafterType := ", stringsTrimSpace, "(ac.DorisType)")
+	g.P("\t\tuseIceberg := false")
 	g.P("\t\tif beforeType == \"\" && afterType == \"\" {")
 	g.P("\t\t\tbeforeType = ", stringsTrimSpace, "(bc.IcebergType)")
 	g.P("\t\t\tafterType = ", stringsTrimSpace, "(ac.IcebergType)")
+	g.P("\t\t\tuseIceberg = true")
+	g.P("\t\t} else if ", stringsEqualFold, "(", stringsTrimSpace, "(after.SyncTier), \"ICEBERG_ONLY\") {")
+	g.P("\t\t\tuseIceberg = true")
 	g.P("\t\t}")
-	g.P("\t\tif !IsSafeDorisTypeEvolution(beforeType, afterType) {")
+	g.P("\t\tsafeEvolution := false")
+	g.P("\t\tif useIceberg {")
+	g.P("\t\t\tsafeEvolution = IsSafeIcebergTypeEvolution(beforeType, afterType)")
+	g.P("\t\t} else {")
+	g.P("\t\t\tsafeEvolution = IsSafeDorisTypeEvolution(beforeType, afterType)")
+	g.P("\t\t}")
+	g.P("\t\tif !safeEvolution {")
 	g.P("\t\t\tviolations = append(violations, DorisEvolutionViolation{")
 	g.P("\t\t\t\tRule:       DORIS006_SAFE_TYPE_EVOLUTION,")
 	g.P("\t\t\t\tTableName:  tableName,")
@@ -3693,7 +3928,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif beforeIce == \"\" || afterIce == \"\" {")
 	g.P("\t\t\treturn nil, ", fmtErrorf, "(\"column %q in table %q has empty DorisType and IcebergType\", ac.ColumnName, after.TableName)")
 	g.P("\t\t}")
-	g.P("\t\tif beforeIce != afterIce && !IsSafeDorisTypeEvolution(beforeIce, afterIce) {")
+	g.P("\t\tif beforeIce != afterIce && !IsSafeIcebergTypeEvolution(beforeIce, afterIce) {")
 	g.P("\t\t\treturn nil, DorisEvolutionViolation{")
 	g.P("\t\t\t\tRule:       DORIS006_SAFE_TYPE_EVOLUTION,")
 	g.P("\t\t\t\tTableName:  after.TableName,")
@@ -4231,12 +4466,93 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 
-	g.P("// IsSafeDorisTypeEvolution reports whether evolving a column from beforeType to")
-	g.P("// afterType is either a no-op or a safe widening type change supported by")
-	g.P("// Apache Doris 4.x Light Schema Change (LSC), StarRocks 4.x, and Apache Iceberg v2.")
-	g.P("func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {")
-	g.P("\tbt := ", stringsToUpper, "(", stringsTrimSpace, "(beforeType))")
-	g.P("\tat := ", stringsToUpper, "(", stringsTrimSpace, "(afterType))")
+	g.P("func dorisNormalizeListPrefix(raw string) string {")
+	g.P("\tt := ", stringsTrimSpace, "(raw)")
+	g.P("\tif len(t) >= 5 && ", stringsEqualFold, "(t[:5], \"LIST<\") && ", stringsHasSuffix, "(t, \">\") {")
+	g.P("\t\treturn \"ARRAY<\" + t[5:]")
+	g.P("\t}")
+	g.P("\treturn t")
+	g.P("}")
+	g.P()
+
+	g.P("func isSafeDorisStructInnerEvolution(beforeInner, afterInner string) bool {")
+	g.P("\tpartsB := dorisSplitTopLevelCommaList(beforeInner)")
+	g.P("\tpartsA := dorisSplitTopLevelCommaList(afterInner)")
+	g.P("\tif len(partsB) == 0 || len(partsB) != len(partsA) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tfor i := range partsB {")
+	g.P("\t\tnameB, _, typeB, okB := dorisSplitStructFieldEntry(partsB[i])")
+	g.P("\t\tnameA, _, typeA, okA := dorisSplitStructFieldEntry(partsA[i])")
+	g.P("\t\tif !okB || !okA || nameB != nameA {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tif !isSafeDorisStructFieldValueEvolution(typeB, typeA) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn true")
+	g.P("}")
+	g.P()
+
+	g.P("func isSafeDorisStructFieldValueEvolution(beforeType, afterType string) bool {")
+	g.P("\trawB := dorisNormalizeListPrefix(beforeType)")
+	g.P("\trawA := dorisNormalizeListPrefix(afterType)")
+	g.P("\tbt := ", stringsToUpper, "(rawB)")
+	g.P("\tat := ", stringsToUpper, "(rawA)")
+	g.P("\tif bt == \"\" || at == \"\" {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"ARRAY<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"ARRAY<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\treturn isSafeDorisStructFieldValueEvolution(rawB[len(\"ARRAY<\"):len(rawB)-1], rawA[len(\"ARRAY<\"):len(rawA)-1])")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"MAP<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"MAP<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\tkB, vB, okB := dorisSplitIcebergTopLevelComma(rawB[len(\"MAP<\") : len(rawB)-1])")
+	g.P("\t\t\tkA, vA, okA := dorisSplitIcebergTopLevelComma(rawA[len(\"MAP<\") : len(rawA)-1])")
+	g.P("\t\t\tif okB && okA {")
+	g.P("\t\t\t\treturn isSafeDorisStructFieldValueEvolution(kB, kA) && isSafeDorisStructFieldValueEvolution(kA, kB) && isSafeDorisStructFieldValueEvolution(vB, vA)")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"STRUCT<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"STRUCT<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\treturn isSafeDorisStructInnerEvolution(rawB[len(\"STRUCT<\"):len(rawB)-1], rawA[len(\"STRUCT<\"):len(rawA)-1])")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif p1, ok1 := parseDorisDatetimePrecision(bt); ok1 {")
+	g.P("\t\tif p2, ok2 := parseDorisDatetimePrecision(at); ok2 {")
+	g.P("\t\t\treturn p1 == p2")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tcanonB := dorisColumnStarRocksDDLType(bt, \"\")")
+	g.P("\tcanonA := dorisColumnStarRocksDDLType(at, \"\")")
+	g.P("\tif canonB == canonA {")
+	g.P("\t\treturn true")
+	g.P("\t}")
+	g.P("\tif m, okB := parseDorisVarcharLength(canonB); okB {")
+	g.P("\t\tif n, okA := parseDorisVarcharLength(canonA); okA {")
+	g.P("\t\t\treturn n >= m")
+	g.P("\t\t}")
+	g.P("\t\treturn canonA == \"STRING\"")
+	g.P("\t}")
+	g.P("\treturn false")
+	g.P("}")
+	g.P()
+
+	g.P("// IsSafeIcebergTypeEvolution reports whether evolving a column from beforeType")
+	g.P("// to afterType is safe under Apache Iceberg v2 schema evolution rules.")
+	g.P("func IsSafeIcebergTypeEvolution(beforeType, afterType string) bool {")
+	g.P("\trawB := dorisNormalizeListPrefix(beforeType)")
+	g.P("\trawA := dorisNormalizeListPrefix(afterType)")
+	g.P("\tbt := ", stringsToUpper, "(rawB)")
+	g.P("\tat := ", stringsToUpper, "(rawA)")
 	g.P("\tif bt == at {")
 	g.P("\t\treturn true")
 	g.P("\t}")
@@ -4245,8 +4561,73 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(bt, \"ARRAY<\") && ", stringsHasSuffix, "(bt, \">\") {")
 	g.P("\t\tif ", stringsHasPrefix, "(at, \"ARRAY<\") && ", stringsHasSuffix, "(at, \">\") {")
-	g.P("\t\t\tinnerB := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(bt, \"ARRAY<\"), \">\")")
-	g.P("\t\t\tinnerA := ", stringsTrimSuffix, "(", stringsTrimPrefix, "(at, \"ARRAY<\"), \">\")")
+	g.P("\t\t\treturn IsSafeIcebergTypeEvolution(rawB[len(\"ARRAY<\"):len(rawB)-1], rawA[len(\"ARRAY<\"):len(rawA)-1])")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"MAP<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"MAP<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\tkB, vB, okB := dorisSplitIcebergTopLevelComma(rawB[len(\"MAP<\") : len(rawB)-1])")
+	g.P("\t\t\tkA, vA, okA := dorisSplitIcebergTopLevelComma(rawA[len(\"MAP<\") : len(rawA)-1])")
+	g.P("\t\t\tif okB && okA {")
+	g.P("\t\t\t\treturn IsSafeIcebergTypeEvolution(kB, kA) && IsSafeIcebergTypeEvolution(kA, kB) && IsSafeIcebergTypeEvolution(vB, vA)")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"STRUCT<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"STRUCT<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\tpartsB := dorisSplitTopLevelCommaList(rawB[len(\"STRUCT<\") : len(rawB)-1])")
+	g.P("\t\t\tpartsA := dorisSplitTopLevelCommaList(rawA[len(\"STRUCT<\") : len(rawA)-1])")
+	g.P("\t\t\tif len(partsB) == 0 || len(partsB) != len(partsA) {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t\tfor i := range partsB {")
+	g.P("\t\t\t\tnameB, _, typeB, okB := dorisSplitStructFieldEntry(partsB[i])")
+	g.P("\t\t\t\tnameA, _, typeA, okA := dorisSplitStructFieldEntry(partsA[i])")
+	g.P("\t\t\t\tif !okB || !okA || nameB != nameA {")
+	g.P("\t\t\t\t\treturn false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif !IsSafeIcebergTypeEvolution(typeB, typeA) {")
+	g.P("\t\t\t\t\treturn false")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t}")
+	g.P("\t\t\treturn true")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tnormalizeIcebergLeaf := func(raw string) string {")
+	g.P("\t\tupper := ", stringsToUpper, "(", stringsTrimSpace, "(raw))")
+	g.P("\t\tswitch upper {")
+	g.P("\t\tcase \"LONG\":")
+	g.P("\t\t\treturn \"BIGINT\"")
+	g.P("\t\tcase \"TIMESTAMPTZ\", \"TIMESTAMP\":")
+	g.P("\t\t\treturn \"DATETIME\"")
+	g.P("\t\t}")
+	g.P("\t\treturn upper")
+	g.P("\t}")
+	g.P("\treturn IsSafeDorisTypeEvolution(normalizeIcebergLeaf(rawB), normalizeIcebergLeaf(rawA))")
+	g.P("}")
+	g.P()
+
+	g.P("// IsSafeDorisTypeEvolution reports whether evolving a column from beforeType to")
+	g.P("// afterType is either a no-op or a safe widening type change supported by")
+	g.P("// Apache Doris 4.x Light Schema Change (LSC), StarRocks 4.x, and Apache Iceberg v2.")
+	g.P("func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {")
+	g.P("\trawB := dorisNormalizeListPrefix(beforeType)")
+	g.P("\trawA := dorisNormalizeListPrefix(afterType)")
+	g.P("\tbt := ", stringsToUpper, "(rawB)")
+	g.P("\tat := ", stringsToUpper, "(rawA)")
+	g.P("\tif bt == at {")
+	g.P("\t\treturn true")
+	g.P("\t}")
+	g.P("\tif bt == \"\" || at == \"\" {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"ARRAY<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"ARRAY<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\tinnerB := rawB[len(\"ARRAY<\") : len(rawB)-1]")
+	g.P("\t\t\tinnerA := rawA[len(\"ARRAY<\") : len(rawA)-1]")
 	g.P("\t\t\treturn IsSafeDorisTypeEvolution(innerB, innerA)")
 	g.P("\t\t}")
 	g.P("\t\treturn false")
@@ -4260,6 +4641,14 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\tif okB && okA {")
 	g.P("\t\t\t\treturn IsSafeDorisTypeEvolution(kB, kA) && IsSafeDorisTypeEvolution(kA, kB) && IsSafeDorisTypeEvolution(vB, vA)")
 	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(bt, \"STRUCT<\") && ", stringsHasSuffix, "(bt, \">\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(at, \"STRUCT<\") && ", stringsHasSuffix, "(at, \">\") {")
+	g.P("\t\t\tinnerB := rawB[len(\"STRUCT<\") : len(rawB)-1]")
+	g.P("\t\t\tinnerA := rawA[len(\"STRUCT<\") : len(rawA)-1]")
+	g.P("\t\t\treturn isSafeDorisStructInnerEvolution(innerB, innerA)")
 	g.P("\t\t}")
 	g.P("\t\treturn false")
 	g.P("\t}")
@@ -4447,6 +4836,54 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn nil")
 	g.P("\t}")
 	g.P("\treturn s")
+	g.P("}")
+	g.P()
+
+	g.P("type dorisStructArrayValuer struct {")
+	g.P("\trows []map[string]any")
+	g.P("}")
+	g.P()
+	g.P("func (v dorisStructArrayValuer) Value() (", driverValue, ", error) {")
+	g.P("\tif len(v.rows) == 0 {")
+	g.P("\t\treturn \"[]\", nil")
+	g.P("\t}")
+	g.P("\tb, err := ", jsonMarshal, "(v.rows)")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn nil, err")
+	g.P("\t}")
+	g.P("\treturn string(b), nil")
+	g.P("}")
+	g.P()
+
+	g.P("func dorisDecodeStructArrayJSON(src any) ([]map[string]", jsonRawMessage, ", bool, error) {")
+	g.P("\tif src == nil {")
+	g.P("\t\treturn nil, false, nil")
+	g.P("\t}")
+	g.P("\tvar s string")
+	g.P("\tswitch v := src.(type) {")
+	g.P("\tcase []byte:")
+	g.P("\t\ts = string(v)")
+	g.P("\tcase string:")
+	g.P("\t\ts = v")
+	g.P("\tcase ", sqlNullString, ":")
+	g.P("\t\tif !v.Valid {")
+	g.P("\t\t\treturn nil, false, nil")
+	g.P("\t\t}")
+	g.P("\t\ts = v.String")
+	g.P("\tcase []map[string]", jsonRawMessage, ":")
+	g.P("\t\treturn v, true, nil")
+	g.P("\tdefault:")
+	g.P("\t\treturn nil, false, ", fmtErrorf, "(\"dorisDecodeStructArrayJSON: unsupported type %T\", src)")
+	g.P("\t}")
+	g.P("\ts = ", stringsTrimSpace, "(s)")
+	g.P("\tif s == \"\" || s == \"[]\" || s == \"null\" || s == \"NULL\" {")
+	g.P("\t\treturn []map[string]", jsonRawMessage, "{}, true, nil")
+	g.P("\t}")
+	g.P("\tvar out []map[string]", jsonRawMessage)
+	g.P("\tif err := ", jsonUnmarshal, "([]byte(s), &out); err != nil {")
+	g.P("\t\treturn nil, false, err")
+	g.P("\t}")
+	g.P("\treturn out, true, nil")
 	g.P("}")
 	g.P()
 
@@ -4844,7 +5281,9 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	g.P("type ", structName, " struct {")
 	for _, c := range tbl.Columns {
 		fieldType := c.GoFieldType
-		if strings.HasSuffix(fieldType, "time.Time") {
+		if c.ArrayKind == "struct" && c.Field.Message != nil {
+			fieldType = "[]*" + g.QualifiedGoIdent(c.Field.Message.GoIdent)
+		} else if strings.HasSuffix(fieldType, "time.Time") {
 			timeIdent := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "time", GoName: "Time"})
 			if c.IsPointer {
 				fieldType = "*" + timeIdent
@@ -4883,6 +5322,8 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	g.P("\treturn []any{")
 	for _, c := range tbl.Columns {
 		switch {
+		case c.ArrayKind == "struct":
+			emitDorisStructValueClosure(g, c)
 		case c.isArray():
 			if c.ColDesc.Nullable {
 				g.P("\t\tdorisNullableArrayValue(r.", c.GoFieldName, "),")
@@ -4969,6 +5410,8 @@ func emitDorisScanRow(g *protogen.GeneratedFile, tbl *dorisTableIR, structName s
 		varName := fmt.Sprintf("col%d", i)
 		scanArgs = append(scanArgs, "&"+varName)
 		switch {
+		case c.ArrayKind == "struct":
+			g.P("\tvar ", varName, " any")
 		case c.isArray():
 			g.P("\tvar ", varName, " ", c.GoFieldType)
 		case c.IsTimestamp || c.IsDate || c.IsUint64:
@@ -4997,6 +5440,8 @@ func emitDorisScanRow(g *protogen.GeneratedFile, tbl *dorisTableIR, structName s
 	for i, c := range tbl.Columns {
 		varName := fmt.Sprintf("col%d", i)
 		switch {
+		case c.ArrayKind == "struct":
+			emitDorisStructScanBlock(g, c, varName)
 		case c.isArray():
 			if c.ArrayKind == "int64" && goType(c.Field.Desc.Kind()) == "uint32" {
 				fmtErrorf := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "fmt", GoName: "Errorf"})
@@ -5253,6 +5698,18 @@ func emitDorisColumnToProto(g *protogen.GeneratedFile, c *dorisColumnIR, targetV
 	}
 
 	switch {
+	case c.ArrayKind == "struct":
+		elemIdent := g.QualifiedGoIdent(c.Field.Message.GoIdent)
+		protoClone := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "google.golang.org/protobuf/proto", GoName: "Clone"})
+		g.P("\tif ", arrayCond, " {")
+		markSet("\t\t")
+		g.P("\t\t", targetVar, ".", protoField, " = make([]*", elemIdent, ", 0, len(r.", c.GoFieldName, "))")
+		g.P("\t\tfor _, item := range r.", c.GoFieldName, " {")
+		g.P("\t\t\tif item != nil {")
+		g.P("\t\t\t\t", targetVar, ".", protoField, " = append(", targetVar, ".", protoField, ", ", protoClone, "(item).(*", elemIdent, "))")
+		g.P("\t\t\t}")
+		g.P("\t\t}")
+		g.P("\t}")
 	case c.ArrayKind == "string":
 		g.P("\tif ", arrayCond, " {")
 		markSet("\t\t")
@@ -5501,6 +5958,17 @@ func emitDorisColumnFromProto(g *protogen.GeneratedFile, c *dorisColumnIR, srcVa
 	}
 
 	switch {
+	case c.ArrayKind == "struct":
+		elemIdent := g.QualifiedGoIdent(c.Field.Message.GoIdent)
+		protoClone := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "google.golang.org/protobuf/proto", GoName: "Clone"})
+		g.P(indent, "if src := ", srcVar, ".Get", protoField, "(); ", arraySrcCond, " {")
+		g.P(indent, "\tr.", c.GoFieldName, " = make([]*", elemIdent, ", 0, len(src))")
+		g.P(indent, "\tfor _, item := range src {")
+		g.P(indent, "\t\tif item != nil {")
+		g.P(indent, "\t\t\tr.", c.GoFieldName, " = append(r.", c.GoFieldName, ", ", protoClone, "(item).(*", elemIdent, "))")
+		g.P(indent, "\t\t}")
+		g.P(indent, "\t}")
+		g.P(indent, "}")
 	case c.ArrayKind == "string":
 		g.P(indent, "if src := ", srcVar, ".Get", protoField, "(); ", arraySrcCond, " {")
 		g.P(indent, "\tr.", c.GoFieldName, " = make(DorisStringArray, len(src))")
@@ -5705,4 +6173,555 @@ func formatGoStringSliceLiteral(items []string) string {
 		quoted[i] = fmt.Sprintf("%q", s)
 	}
 	return "[]string{" + strings.Join(quoted, ", ") + "}"
+}
+
+func validateDorisStructSubtree(rootField protoreflect.FullName, msg *protogen.Message, visited map[protoreflect.FullName]bool) error {
+	if msg == nil {
+		return nil
+	}
+	for _, ef := range msg.Fields {
+		if isFieldSkipped(ef) {
+			continue
+		}
+		if ef.Desc.IsMap() {
+			valKind := ef.Desc.MapValue().Kind()
+			if valKind == protoreflect.MessageKind || valKind == protoreflect.GroupKind || valKind == protoreflect.EnumKind {
+				return fmt.Errorf("field %s: nested map field %s.%s has unsupported map value kind %v for Doris ARRAY<STRUCT<...>>", rootField, msg.Desc.Name(), ef.Desc.Name(), valKind)
+			}
+			continue
+		}
+		if ef.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(ef) && !isWellKnownDate(ef) && ef.Message != nil {
+			if visited[ef.Message.Desc.FullName()] {
+				return fmt.Errorf("field %s: recursive message reference %s.%s -> %s is unsupported in Doris ARRAY<STRUCT<...>>", rootField, msg.Desc.Name(), ef.Desc.Name(), ef.Message.Desc.FullName())
+			}
+			nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+			for k, v := range visited {
+				nextVisited[k] = v
+			}
+			nextVisited[ef.Message.Desc.FullName()] = true
+			if err := validateDorisStructSubtree(rootField, ef.Message, nextVisited); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateDorisStructMsgShape(rootField protoreflect.FullName, rawInner string, msg *protogen.Message, visited map[protoreflect.FullName]bool) error {
+	if msg == nil {
+		return fmt.Errorf("field %s: missing protobuf message descriptor for STRUCT", rootField)
+	}
+	parts := splitTopLevelCommaList(rawInner)
+	if len(parts) == 0 {
+		return fmt.Errorf("field %s: empty STRUCT definition in %s", rootField, msg.Desc.Name())
+	}
+	protoFields := make(map[string]*protogen.Field, len(msg.Fields))
+	for _, ef := range msg.Fields {
+		if isFieldSkipped(ef) {
+			continue
+		}
+		protoFields[string(ef.Desc.Name())] = ef
+	}
+	for _, part := range parts {
+		sqlFieldName, _, sqlFieldType, ok := splitDorisStructFieldEntry(part)
+		if !ok {
+			return fmt.Errorf("field %s: invalid STRUCT field %q on message %s", rootField, part, msg.Desc.Name())
+		}
+		ef, exists := protoFields[sqlFieldName]
+		if !exists {
+			return fmt.Errorf("field %s: SQL STRUCT field %q does not match any protobuf field on %s", rootField, sqlFieldName, msg.Desc.Name())
+		}
+		if ef.Desc.Kind() == protoreflect.MessageKind && !ef.Desc.IsMap() && !isWellKnownTimestamp(ef) && !isWellKnownDate(ef) && ef.Message != nil {
+			nestedType := strings.TrimSpace(sqlFieldType)
+			upperNested := strings.ToUpper(nestedType)
+			if ef.Desc.IsList() {
+				switch {
+				case strings.HasPrefix(upperNested, "ARRAY<") && strings.HasSuffix(upperNested, ">"):
+					nestedType = nestedType[len("ARRAY<") : len(nestedType)-1]
+					upperNested = strings.ToUpper(strings.TrimSpace(nestedType))
+				case strings.HasPrefix(upperNested, "LIST<") && strings.HasSuffix(upperNested, ">"):
+					nestedType = nestedType[len("LIST<") : len(nestedType)-1]
+					upperNested = strings.ToUpper(strings.TrimSpace(nestedType))
+				}
+			}
+			if strings.HasPrefix(upperNested, "STRUCT<") && strings.HasSuffix(upperNested, ">") {
+				nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[ef.Message.Desc.FullName()] = true
+				nestedInner := strings.TrimSpace(nestedType)[len("STRUCT<") : len(strings.TrimSpace(nestedType))-1]
+				if err := validateDorisStructMsgShape(rootField, nestedInner, ef.Message, nextVisited); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateDorisArrayStructProtoShape(field *protogen.Field, dorisType string) error {
+	if field == nil || field.Message == nil {
+		return fmt.Errorf("missing message descriptor for ARRAY<STRUCT<...>> field")
+	}
+	trimmed := strings.TrimSpace(dorisType)
+	upper := strings.ToUpper(trimmed)
+	if !strings.HasPrefix(upper, "ARRAY<") || !strings.HasSuffix(upper, ">") {
+		return fmt.Errorf("field %s: expected ARRAY<STRUCT<...>>, got %q", field.Desc.FullName(), dorisType)
+	}
+	arrayInner := strings.TrimSpace(trimmed[len("ARRAY<") : len(trimmed)-1])
+	upperInner := strings.ToUpper(arrayInner)
+	if !strings.HasPrefix(upperInner, "STRUCT<") || !strings.HasSuffix(upperInner, ">") {
+		return fmt.Errorf("field %s: expected ARRAY<STRUCT<...>>, got %q", field.Desc.FullName(), dorisType)
+	}
+	structInner := arrayInner[len("STRUCT<") : len(arrayInner)-1]
+	visited := map[protoreflect.FullName]bool{field.Message.Desc.FullName(): true}
+	if err := validateDorisStructSubtree(field.Desc.FullName(), field.Message, visited); err != nil {
+		return err
+	}
+	return validateDorisStructMsgShape(field.Desc.FullName(), structInner, field.Message, visited)
+}
+
+func emitDorisStructValueClosure(g *protogen.GeneratedFile, c *dorisColumnIR) {
+	g.P("\t\tfunc() any {")
+	if c.ColDesc.Nullable {
+		g.P("\t\t\tif r.", c.GoFieldName, " == nil {")
+		g.P("\t\t\t\treturn nil")
+		g.P("\t\t\t}")
+	}
+	g.P("\t\t\tif len(r.", c.GoFieldName, ") == 0 {")
+	g.P("\t\t\t\treturn \"[]\"")
+	g.P("\t\t\t}")
+	g.P("\t\t\trows := make([]map[string]any, 0, len(r.", c.GoFieldName, "))")
+	g.P("\t\t\tfor _, item := range r.", c.GoFieldName, " {")
+	g.P("\t\t\t\tif item == nil {")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	seq := 0
+	emitDorisStructItemToMap(g, c.Field.Message, "item", "row", "\t\t\t\t", &seq, map[protoreflect.FullName]bool{c.Field.Message.Desc.FullName(): true})
+	g.P("\t\t\t\trows = append(rows, row)")
+	g.P("\t\t\t}")
+	g.P("\t\t\treturn dorisStructArrayValuer{rows: rows}")
+	g.P("\t\t}(),")
+}
+
+func emitDorisStructItemToMap(
+	g *protogen.GeneratedFile,
+	msg *protogen.Message,
+	itemVar string,
+	mapVar string,
+	indent string,
+	seq *int,
+	visited map[protoreflect.FullName]bool,
+) {
+	g.P(indent, mapVar, " := make(map[string]any, ", len(msg.Fields), ")")
+	for _, ef := range msg.Fields {
+		if isFieldSkipped(ef) {
+			continue
+		}
+		*seq++
+		id := *seq
+		key := fmt.Sprintf("%q", string(ef.Desc.Name()))
+		goName := ef.GoName
+
+		switch {
+		case ef.Desc.IsMap():
+			g.P(indent, mapVar, "[", key, "] = ", itemVar, ".Get", goName, "()")
+		case ef.Desc.IsList():
+			switch {
+			case isWellKnownTimestamp(ef):
+				srcVar := fmt.Sprintf("tsSrc%d", id)
+				dstVar := fmt.Sprintf("tsDst%d", id)
+				g.P(indent, srcVar, " := ", itemVar, ".Get", goName, "()")
+				g.P(indent, dstVar, " := make([]string, 0, len(", srcVar, "))")
+				g.P(indent, "for _, ts := range ", srcVar, " {")
+				g.P(indent, "\tif ts != nil {")
+				g.P(indent, "\t\t", dstVar, " = append(", dstVar, ", ts.AsTime().UTC().Format(\"2006-01-02 15:04:05.999999\"))")
+				g.P(indent, "\t}")
+				g.P(indent, "}")
+				g.P(indent, mapVar, "[", key, "] = ", dstVar)
+			case isWellKnownDate(ef):
+				srcVar := fmt.Sprintf("dtSrc%d", id)
+				dstVar := fmt.Sprintf("dtDst%d", id)
+				g.P(indent, srcVar, " := ", itemVar, ".Get", goName, "()")
+				g.P(indent, dstVar, " := make([]string, 0, len(", srcVar, "))")
+				g.P(indent, "for _, dt := range ", srcVar, " {")
+				g.P(indent, "\tif ds := formatDorisDateParts(dt.GetYear(), dt.GetMonth(), dt.GetDay()); ds != \"\" {")
+				g.P(indent, "\t\t", dstVar, " = append(", dstVar, ", ds)")
+				g.P(indent, "\t}")
+				g.P(indent, "}")
+				g.P(indent, mapVar, "[", key, "] = ", dstVar)
+			case ef.Desc.Kind() == protoreflect.EnumKind:
+				enumPrefix := protoEnumPrefix(ef.Desc.Enum())
+				srcVar := fmt.Sprintf("enSrc%d", id)
+				dstVar := fmt.Sprintf("enDst%d", id)
+				g.P(indent, srcVar, " := ", itemVar, ".Get", goName, "()")
+				g.P(indent, dstVar, " := make([]string, len(", srcVar, "))")
+				g.P(indent, "for i, ev := range ", srcVar, " {")
+				g.P(indent, "\t", dstVar, "[i] = stripProtoEnumPrefix(ev.String(), ", fmt.Sprintf("%q", enumPrefix), ")")
+				g.P(indent, "}")
+				g.P(indent, mapVar, "[", key, "] = ", dstVar)
+			case ef.Desc.Kind() == protoreflect.MessageKind && ef.Message != nil && !visited[ef.Message.Desc.FullName()]:
+				nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[ef.Message.Desc.FullName()] = true
+				srcVar := fmt.Sprintf("subSrc%d", id)
+				dstVar := fmt.Sprintf("subDst%d", id)
+				subItem := fmt.Sprintf("subItem%d", id)
+				subMap := fmt.Sprintf("subRow%d", id)
+				g.P(indent, srcVar, " := ", itemVar, ".Get", goName, "()")
+				g.P(indent, dstVar, " := make([]map[string]any, 0, len(", srcVar, "))")
+				g.P(indent, "for _, ", subItem, " := range ", srcVar, " {")
+				g.P(indent, "\tif ", subItem, " == nil { continue }")
+				emitDorisStructItemToMap(g, ef.Message, subItem, subMap, indent+"\t", seq, nextVisited)
+				g.P(indent, "\t", dstVar, " = append(", dstVar, ", ", subMap, ")")
+				g.P(indent, "}")
+				g.P(indent, mapVar, "[", key, "] = ", dstVar)
+			default:
+				elemType := goType(ef.Desc.Kind())
+				srcVar := fmt.Sprintf("slSrc%d", id)
+				g.P(indent, "if ", srcVar, " := ", itemVar, ".Get", goName, "(); len(", srcVar, ") > 0 {")
+				g.P(indent, "\t", mapVar, "[", key, "] = ", srcVar)
+				g.P(indent, "} else {")
+				g.P(indent, "\t", mapVar, "[", key, "] = []", elemType, "{}")
+				g.P(indent, "}")
+			}
+		case isWellKnownTimestamp(ef):
+			g.P(indent, "if ts := ", itemVar, ".Get", goName, "(); ts != nil {")
+			g.P(indent, "\t", mapVar, "[", key, "] = ts.AsTime().UTC().Format(\"2006-01-02 15:04:05.999999\")")
+			g.P(indent, "} else {")
+			g.P(indent, "\t", mapVar, "[", key, "] = nil")
+			g.P(indent, "}")
+		case isWellKnownDate(ef):
+			g.P(indent, "if dt := ", itemVar, ".Get", goName, "(); dt != nil {")
+			g.P(indent, "\tif ds := formatDorisDateParts(dt.GetYear(), dt.GetMonth(), dt.GetDay()); ds != \"\" {")
+			g.P(indent, "\t\t", mapVar, "[", key, "] = ds")
+			g.P(indent, "\t} else {")
+			g.P(indent, "\t\t", mapVar, "[", key, "] = nil")
+			g.P(indent, "\t}")
+			g.P(indent, "} else {")
+			g.P(indent, "\t", mapVar, "[", key, "] = nil")
+			g.P(indent, "}")
+		case ef.Desc.Kind() == protoreflect.EnumKind:
+			enumPrefix := protoEnumPrefix(ef.Desc.Enum())
+			stringsTrimPrefix := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimPrefix"})
+			if ef.Desc.HasOptionalKeyword() {
+				g.P(indent, "if ", itemVar, ".", goName, " != nil {")
+				g.P(indent, "\t", mapVar, "[", key, "] = ", stringsTrimPrefix, "(", itemVar, ".", goName, ".String(), ", fmt.Sprintf("%q", enumPrefix), ")")
+				g.P(indent, "} else {")
+				g.P(indent, "\t", mapVar, "[", key, "] = nil")
+				g.P(indent, "}")
+			} else if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(indent, "if ov, ok := ", itemVar, ".Get", ef.Oneof.GoName, "().(*", oneofWrapper, "); ok && ov != nil {")
+				g.P(indent, "\t", mapVar, "[", key, "] = ", stringsTrimPrefix, "(ov.", goName, ".String(), ", fmt.Sprintf("%q", enumPrefix), ")")
+				g.P(indent, "} else {")
+				g.P(indent, "\t", mapVar, "[", key, "] = nil")
+				g.P(indent, "}")
+			} else {
+				g.P(indent, mapVar, "[", key, "] = stripProtoEnumPrefix(", itemVar, ".Get", goName, "().String(), ", fmt.Sprintf("%q", enumPrefix), ")")
+			}
+		case ef.Desc.Kind() == protoreflect.MessageKind && ef.Message != nil && !visited[ef.Message.Desc.FullName()]:
+			nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+			for k, v := range visited {
+				nextVisited[k] = v
+			}
+			nextVisited[ef.Message.Desc.FullName()] = true
+			subVar := fmt.Sprintf("subMsg%d", id)
+			subMap := fmt.Sprintf("subRow%d", id)
+			g.P(indent, "if ", subVar, " := ", itemVar, ".Get", goName, "(); ", subVar, " != nil {")
+			emitDorisStructItemToMap(g, ef.Message, subVar, subMap, indent+"\t", seq, nextVisited)
+			g.P(indent, "\t", mapVar, "[", key, "] = ", subMap)
+			g.P(indent, "} else {")
+			g.P(indent, "\t", mapVar, "[", key, "] = nil")
+			g.P(indent, "}")
+		default:
+			if ef.Desc.HasOptionalKeyword() {
+				g.P(indent, "if ", itemVar, ".", goName, " != nil {")
+				if ef.Desc.Kind() == protoreflect.BytesKind {
+					g.P(indent, "\t", mapVar, "[", key, "] = ", itemVar, ".", goName)
+				} else {
+					g.P(indent, "\t", mapVar, "[", key, "] = *", itemVar, ".", goName)
+				}
+				g.P(indent, "} else {")
+				g.P(indent, "\t", mapVar, "[", key, "] = nil")
+				g.P(indent, "}")
+			} else if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(indent, "if ov, ok := ", itemVar, ".Get", ef.Oneof.GoName, "().(*", oneofWrapper, "); ok && ov != nil {")
+				g.P(indent, "\t", mapVar, "[", key, "] = ov.", goName)
+				g.P(indent, "} else {")
+				g.P(indent, "\t", mapVar, "[", key, "] = nil")
+				g.P(indent, "}")
+			} else {
+				g.P(indent, mapVar, "[", key, "] = ", itemVar, ".Get", goName, "()")
+			}
+		}
+	}
+}
+
+func emitDorisStructScanBlock(g *protogen.GeneratedFile, c *dorisColumnIR, varName string) {
+	elemIdent := g.QualifiedGoIdent(c.Field.Message.GoIdent)
+	protoClone := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "google.golang.org/protobuf/proto", GoName: "Clone"})
+	g.P("\t{")
+	g.P("\t\tif direct, ok := ", varName, ".([]*", elemIdent, "); ok {")
+	g.P("\t\t\tif direct != nil {")
+	g.P("\t\t\t\tcp := make([]*", elemIdent, ", len(direct))")
+	g.P("\t\t\t\tfor idx, elem := range direct {")
+	g.P("\t\t\t\t\tif elem != nil {")
+	g.P("\t\t\t\t\t\tcp[idx] = ", protoClone, "(elem).(*", elemIdent, ")")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tr.", c.GoFieldName, " = cp")
+	g.P("\t\t\t}")
+	g.P("\t\t} else if rawObjs, ok, err := dorisDecodeStructArrayJSON(", varName, "); err != nil {")
+	g.P("\t\t\treturn err")
+	g.P("\t\t} else if ok {")
+	g.P("\t\t\toutSlice := make([]*", elemIdent, ", 0, len(rawObjs))")
+	g.P("\t\t\tfor _, obj := range rawObjs {")
+	g.P("\t\t\t\tif obj == nil {")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\telem := &", elemIdent, "{}")
+	seq := 0
+	emitDorisStructMapToItem(g, c.Field.Message, "obj", "elem", "\t\t\t\t", &seq, map[protoreflect.FullName]bool{c.Field.Message.Desc.FullName(): true})
+	g.P("\t\t\t\toutSlice = append(outSlice, elem)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tr.", c.GoFieldName, " = outSlice")
+	g.P("\t\t}")
+	g.P("\t}")
+}
+
+func emitDorisStructMapToItem(
+	g *protogen.GeneratedFile,
+	msg *protogen.Message,
+	objVar string,
+	elemVar string,
+	indent string,
+	seq *int,
+	visited map[protoreflect.FullName]bool,
+) {
+	jsonUnmarshal := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "Unmarshal"})
+	jsonRawMessage := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "RawMessage"})
+	stringsTrimSpace := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimSpace"})
+
+	for _, ef := range msg.Fields {
+		if isFieldSkipped(ef) {
+			continue
+		}
+		*seq++
+		id := *seq
+		key := fmt.Sprintf("%q", string(ef.Desc.Name()))
+		rawVar := fmt.Sprintf("rawVal%d", id)
+		goName := ef.GoName
+
+		g.P(indent, "if ", rawVar, ", exists := ", objVar, "[", key, "]; exists && len(", rawVar, ") > 0 && ", stringsTrimSpace, "(string(", rawVar, ")) != \"null\" {")
+		innerIndent := indent + "\t"
+		switch {
+		case ef.Desc.IsMap():
+			keyGo := goType(ef.Desc.MapKey().Kind())
+			valGo := goType(ef.Desc.MapValue().Kind())
+			mapVar := fmt.Sprintf("mv%d", id)
+			g.P(innerIndent, "var ", mapVar, " map[", keyGo, "]", valGo)
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", mapVar, "); err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			g.P(innerIndent, elemVar, ".", goName, " = ", mapVar)
+		case ef.Desc.IsList():
+			switch {
+			case isWellKnownTimestamp(ef):
+				tsIdent := g.QualifiedGoIdent(ef.Message.GoIdent)
+				tsNew := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "google.golang.org/protobuf/types/known/timestamppb", GoName: "New"})
+				strList := fmt.Sprintf("tsStrs%d", id)
+				dstList := fmt.Sprintf("tsList%d", id)
+				g.P(innerIndent, "var ", strList, " []string")
+				g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", strList, "); err != nil {")
+				g.P(innerIndent, "\treturn err")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, dstList, " := make([]*", tsIdent, ", 0, len(", strList, "))")
+				g.P(innerIndent, "for _, s := range ", strList, " {")
+				g.P(innerIndent, "\tt, ok, err := scanDorisTime(s)")
+				g.P(innerIndent, "\tif err != nil { return err }")
+				g.P(innerIndent, "\tif ok { ", dstList, " = append(", dstList, ", ", tsNew, "(t)) }")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, elemVar, ".", goName, " = ", dstList)
+			case isWellKnownDate(ef):
+				dtIdent := g.QualifiedGoIdent(ef.Message.GoIdent)
+				strList := fmt.Sprintf("dtStrs%d", id)
+				dstList := fmt.Sprintf("dtList%d", id)
+				g.P(innerIndent, "var ", strList, " []string")
+				g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", strList, "); err != nil {")
+				g.P(innerIndent, "\treturn err")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, dstList, " := make([]*", dtIdent, ", 0, len(", strList, "))")
+				g.P(innerIndent, "for _, s := range ", strList, " {")
+				g.P(innerIndent, "\tds, err := scanDorisDateStrChecked(s)")
+				g.P(innerIndent, "\tif err != nil { return err }")
+				g.P(innerIndent, "\tif y, m, d, ok := parseDorisDateParts(ds); ok {")
+				g.P(innerIndent, "\t\t", dstList, " = append(", dstList, ", &", dtIdent, "{Year: y, Month: m, Day: d})")
+				g.P(innerIndent, "\t}")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, elemVar, ".", goName, " = ", dstList)
+			case ef.Desc.Kind() == protoreflect.EnumKind:
+				enumIdent := g.QualifiedGoIdent(ef.Enum.GoIdent)
+				enumPrefix := protoEnumPrefix(ef.Desc.Enum())
+				strList := fmt.Sprintf("enStrs%d", id)
+				numList := fmt.Sprintf("enNums%d", id)
+				dstList := fmt.Sprintf("enList%d", id)
+				g.P(innerIndent, "var ", strList, " []string")
+				g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", strList, "); err == nil {")
+				g.P(innerIndent, "\t", dstList, " := make([]", enumIdent, ", len(", strList, "))")
+				g.P(innerIndent, "\tfor i, es := range ", strList, " {")
+				g.P(innerIndent, "\t\t", dstList, "[i] = ", enumIdent, "(lookupProtoEnumValue(", enumIdent, "_value, es, ", fmt.Sprintf("%q", enumPrefix), "))")
+				g.P(innerIndent, "\t}")
+				g.P(innerIndent, "\t", elemVar, ".", goName, " = ", dstList)
+				g.P(innerIndent, "} else {")
+				g.P(innerIndent, "\tvar ", numList, " []int32")
+				g.P(innerIndent, "\tif err2 := ", jsonUnmarshal, "(", rawVar, ", &", numList, "); err2 != nil { return err }")
+				g.P(innerIndent, "\t", dstList, " := make([]", enumIdent, ", len(", numList, "))")
+				g.P(innerIndent, "\tfor i, en := range ", numList, " { ", dstList, "[i] = ", enumIdent, "(en) }")
+				g.P(innerIndent, "\t", elemVar, ".", goName, " = ", dstList)
+				g.P(innerIndent, "}")
+			case ef.Desc.Kind() == protoreflect.MessageKind && ef.Message != nil && !visited[ef.Message.Desc.FullName()]:
+				nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[ef.Message.Desc.FullName()] = true
+				subIdent := g.QualifiedGoIdent(ef.Message.GoIdent)
+				rawSubs := fmt.Sprintf("rawSubs%d", id)
+				subObjs := fmt.Sprintf("subObjs%d", id)
+				subElem := fmt.Sprintf("subElem%d", id)
+				subObj := fmt.Sprintf("subObj%d", id)
+				g.P(innerIndent, "var ", rawSubs, " []map[string]", jsonRawMessage)
+				g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", rawSubs, "); err != nil { return err }")
+				g.P(innerIndent, subObjs, " := make([]*", subIdent, ", 0, len(", rawSubs, "))")
+				g.P(innerIndent, "for _, ", subObj, " := range ", rawSubs, " {")
+				g.P(innerIndent, "\tif ", subObj, " == nil { continue }")
+				g.P(innerIndent, "\t", subElem, " := &", subIdent, "{}")
+				emitDorisStructMapToItem(g, ef.Message, subObj, subElem, innerIndent+"\t", seq, nextVisited)
+				g.P(innerIndent, "\t", subObjs, " = append(", subObjs, ", ", subElem, ")")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, elemVar, ".", goName, " = ", subObjs)
+			default:
+				slVar := fmt.Sprintf("sl%d", id)
+				g.P(innerIndent, "var ", slVar, " []", goType(ef.Desc.Kind()))
+				g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", slVar, "); err != nil {")
+				g.P(innerIndent, "\treturn err")
+				g.P(innerIndent, "}")
+				g.P(innerIndent, elemVar, ".", goName, " = ", slVar)
+			}
+		case isWellKnownTimestamp(ef):
+			tsNew := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "google.golang.org/protobuf/types/known/timestamppb", GoName: "New"})
+			tsRaw := fmt.Sprintf("tsRaw%d", id)
+			g.P(innerIndent, "var ", tsRaw, " string")
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", tsRaw, "); err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			g.P(innerIndent, "tsVal, tsOK, err := scanDorisTime(", tsRaw, ")")
+			g.P(innerIndent, "if err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			g.P(innerIndent, "if tsOK {")
+			if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(innerIndent, "\t", elemVar, ".", ef.Oneof.GoName, " = &", oneofWrapper, "{", goName, ": ", tsNew, "(tsVal)}")
+			} else {
+				g.P(innerIndent, "\t", elemVar, ".", goName, " = ", tsNew, "(tsVal)")
+			}
+			g.P(innerIndent, "}")
+		case isWellKnownDate(ef):
+			dtIdent := g.QualifiedGoIdent(ef.Message.GoIdent)
+			dtRaw := fmt.Sprintf("dtRaw%d", id)
+			g.P(innerIndent, "var ", dtRaw, " string")
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", dtRaw, "); err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			g.P(innerIndent, "ds, err := scanDorisDateStrChecked(", dtRaw, ")")
+			g.P(innerIndent, "if err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			g.P(innerIndent, "if y, m, d, ok := parseDorisDateParts(ds); ok {")
+			if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(innerIndent, "\t", elemVar, ".", ef.Oneof.GoName, " = &", oneofWrapper, "{", goName, ": &", dtIdent, "{Year: y, Month: m, Day: d}}")
+			} else {
+				g.P(innerIndent, "\t", elemVar, ".", goName, " = &", dtIdent, "{Year: y, Month: m, Day: d}")
+			}
+			g.P(innerIndent, "}")
+		case ef.Desc.Kind() == protoreflect.EnumKind:
+			enumIdent := g.QualifiedGoIdent(ef.Enum.GoIdent)
+			enumPrefix := protoEnumPrefix(ef.Desc.Enum())
+			evStr := fmt.Sprintf("evStr%d", id)
+			evNum := fmt.Sprintf("evNum%d", id)
+			evVal := fmt.Sprintf("evVal%d", id)
+			assignEnum := func(assignIndent string) {
+				if ef.Desc.HasOptionalKeyword() {
+					g.P(assignIndent, elemVar, ".", goName, " = &", evVal)
+				} else if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+					oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+					g.P(assignIndent, elemVar, ".", ef.Oneof.GoName, " = &", oneofWrapper, "{", goName, ": ", evVal, "}")
+				} else {
+					g.P(assignIndent, elemVar, ".", goName, " = ", evVal)
+				}
+			}
+			g.P(innerIndent, "var ", evStr, " string")
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", evStr, "); err == nil {")
+			g.P(innerIndent, "\tif rawEnum, ok := lookupProtoEnumValueOk(", enumIdent, "_value, ", evStr, ", ", fmt.Sprintf("%q", enumPrefix), "); ok {")
+			g.P(innerIndent, "\t\t", evVal, " := ", enumIdent, "(rawEnum)")
+			assignEnum(innerIndent + "\t\t")
+			g.P(innerIndent, "\t}")
+			g.P(innerIndent, "} else {")
+			g.P(innerIndent, "\tvar ", evNum, " int32")
+			g.P(innerIndent, "\tif err2 := ", jsonUnmarshal, "(", rawVar, ", &", evNum, "); err2 != nil { return err }")
+			g.P(innerIndent, "\t", evVal, " := ", enumIdent, "(", evNum, ")")
+			assignEnum(innerIndent + "\t")
+			g.P(innerIndent, "}")
+		case ef.Desc.Kind() == protoreflect.MessageKind && ef.Message != nil && !visited[ef.Message.Desc.FullName()]:
+			nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+			for k, v := range visited {
+				nextVisited[k] = v
+			}
+			nextVisited[ef.Message.Desc.FullName()] = true
+			subIdent := g.QualifiedGoIdent(ef.Message.GoIdent)
+			subObj := fmt.Sprintf("subObj%d", id)
+			subElem := fmt.Sprintf("subElem%d", id)
+			g.P(innerIndent, "var ", subObj, " map[string]", jsonRawMessage)
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", subObj, "); err != nil { return err }")
+			g.P(innerIndent, "if ", subObj, " != nil {")
+			g.P(innerIndent, "\t", subElem, " := &", subIdent, "{}")
+			emitDorisStructMapToItem(g, ef.Message, subObj, subElem, innerIndent+"\t", seq, nextVisited)
+			if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(innerIndent, "\t", elemVar, ".", ef.Oneof.GoName, " = &", oneofWrapper, "{", goName, ": ", subElem, "}")
+			} else {
+				g.P(innerIndent, "\t", elemVar, ".", goName, " = ", subElem)
+			}
+			g.P(innerIndent, "}")
+		default:
+			vVar := fmt.Sprintf("v%d", id)
+			g.P(innerIndent, "var ", vVar, " ", goType(ef.Desc.Kind()))
+			g.P(innerIndent, "if err := ", jsonUnmarshal, "(", rawVar, ", &", vVar, "); err != nil {")
+			g.P(innerIndent, "\treturn err")
+			g.P(innerIndent, "}")
+			if ef.Desc.HasOptionalKeyword() {
+				if ef.Desc.Kind() == protoreflect.BytesKind {
+					g.P(innerIndent, "if ", vVar, " == nil {")
+					g.P(innerIndent, "\t", vVar, " = []byte{}")
+					g.P(innerIndent, "}")
+					g.P(innerIndent, elemVar, ".", goName, " = ", vVar)
+				} else {
+					g.P(innerIndent, elemVar, ".", goName, " = &", vVar)
+				}
+			} else if ef.Oneof != nil && !ef.Oneof.Desc.IsSynthetic() {
+				oneofWrapper := g.QualifiedGoIdent(ef.GoIdent)
+				g.P(innerIndent, elemVar, ".", ef.Oneof.GoName, " = &", oneofWrapper, "{", goName, ": ", vVar, "}")
+			} else {
+				g.P(innerIndent, elemVar, ".", goName, " = ", vVar)
+			}
+		}
+		g.P(indent, "}")
+	}
 }

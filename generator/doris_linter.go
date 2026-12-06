@@ -181,11 +181,21 @@ func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutio
 		}
 		beforeType := strings.TrimSpace(bc.DorisType)
 		afterType := strings.TrimSpace(ac.DorisType)
+		useIceberg := false
 		if beforeType == "" && afterType == "" {
 			beforeType = strings.TrimSpace(bc.IcebergType)
 			afterType = strings.TrimSpace(ac.IcebergType)
+			useIceberg = true
+		} else if strings.EqualFold(strings.TrimSpace(after.SyncTier), "ICEBERG_ONLY") {
+			useIceberg = true
 		}
-		if !IsSafeDorisTypeEvolution(beforeType, afterType) {
+		safeEvolution := false
+		if useIceberg {
+			safeEvolution = IsSafeIcebergTypeEvolution(beforeType, afterType)
+		} else {
+			safeEvolution = IsSafeDorisTypeEvolution(beforeType, afterType)
+		}
+		if !safeEvolution {
 			violations = append(violations, DorisEvolutionViolation{
 				Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
 				TableName:  tableName,
@@ -360,9 +370,155 @@ func ValidateDorisEvolution(before, after []DorisTableDescriptor) error {
 //   - INT -> BIGINT or LARGEINT
 //   - BIGINT -> LARGEINT
 //   - FLOAT -> DOUBLE
+func normalizeDorisListPrefix(raw string) string {
+	t := strings.TrimSpace(raw)
+	if len(t) >= 5 && strings.EqualFold(t[:5], "LIST<") && strings.HasSuffix(t, ">") {
+		return "ARRAY<" + t[5:]
+	}
+	return t
+}
+
+func isSafeDorisStructInnerEvolution(beforeInner, afterInner string) bool {
+	partsB := splitTopLevelCommaList(beforeInner)
+	partsA := splitTopLevelCommaList(afterInner)
+	if len(partsB) == 0 || len(partsB) != len(partsA) {
+		return false
+	}
+	for i := range partsB {
+		nameB, _, typeB, okB := splitDorisStructFieldEntry(partsB[i])
+		nameA, _, typeA, okA := splitDorisStructFieldEntry(partsA[i])
+		if !okB || !okA || nameB != nameA {
+			return false
+		}
+		if !isSafeDorisStructFieldValueEvolution(typeB, typeA) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeDorisStructFieldValueEvolution(beforeType, afterType string) bool {
+	rawB := normalizeDorisListPrefix(beforeType)
+	rawA := normalizeDorisListPrefix(afterType)
+	bt := strings.ToUpper(rawB)
+	at := strings.ToUpper(rawA)
+	if bt == "" || at == "" {
+		return false
+	}
+	if strings.HasPrefix(bt, "ARRAY<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "ARRAY<") && strings.HasSuffix(at, ">") {
+			return isSafeDorisStructFieldValueEvolution(rawB[len("ARRAY<"):len(rawB)-1], rawA[len("ARRAY<"):len(rawA)-1])
+		}
+		return false
+	}
+	if strings.HasPrefix(bt, "MAP<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "MAP<") && strings.HasSuffix(at, ">") {
+			kB, vB, okB := splitIcebergTopLevelComma(rawB[len("MAP<") : len(rawB)-1])
+			kA, vA, okA := splitIcebergTopLevelComma(rawA[len("MAP<") : len(rawA)-1])
+			if okB && okA {
+				return isSafeDorisStructFieldValueEvolution(kB, kA) &&
+					isSafeDorisStructFieldValueEvolution(kA, kB) &&
+					isSafeDorisStructFieldValueEvolution(vB, vA)
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(bt, "STRUCT<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "STRUCT<") && strings.HasSuffix(at, ">") {
+			return isSafeDorisStructInnerEvolution(rawB[len("STRUCT<"):len(rawB)-1], rawA[len("STRUCT<"):len(rawA)-1])
+		}
+		return false
+	}
+	if p1, ok1 := parseDorisDatetimePrecision(bt); ok1 {
+		if p2, ok2 := parseDorisDatetimePrecision(at); ok2 {
+			return p1 == p2
+		}
+		return false
+	}
+	canonB := dorisColumnStarRocksDDLType(bt, "")
+	canonA := dorisColumnStarRocksDDLType(at, "")
+	if canonB == canonA {
+		return true
+	}
+	if m, okB := parseDorisVarcharLength(canonB); okB {
+		if n, okA := parseDorisVarcharLength(canonA); okA {
+			return n >= m
+		}
+		return canonA == "STRING"
+	}
+	return false
+}
+
+// IsSafeIcebergTypeEvolution reports whether evolving a column from beforeType
+// to afterType is safe under Apache Iceberg v2 schema evolution rules.
+func IsSafeIcebergTypeEvolution(beforeType, afterType string) bool {
+	rawB := normalizeDorisListPrefix(beforeType)
+	rawA := normalizeDorisListPrefix(afterType)
+	bt := strings.ToUpper(rawB)
+	at := strings.ToUpper(rawA)
+	if bt == at {
+		return true
+	}
+	if bt == "" || at == "" {
+		return false
+	}
+	if strings.HasPrefix(bt, "ARRAY<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "ARRAY<") && strings.HasSuffix(at, ">") {
+			return IsSafeIcebergTypeEvolution(rawB[len("ARRAY<"):len(rawB)-1], rawA[len("ARRAY<"):len(rawA)-1])
+		}
+		return false
+	}
+	if strings.HasPrefix(bt, "MAP<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "MAP<") && strings.HasSuffix(at, ">") {
+			kB, vB, okB := splitIcebergTopLevelComma(rawB[len("MAP<") : len(rawB)-1])
+			kA, vA, okA := splitIcebergTopLevelComma(rawA[len("MAP<") : len(rawA)-1])
+			if okB && okA {
+				return IsSafeIcebergTypeEvolution(kB, kA) &&
+					IsSafeIcebergTypeEvolution(kA, kB) &&
+					IsSafeIcebergTypeEvolution(vB, vA)
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(bt, "STRUCT<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "STRUCT<") && strings.HasSuffix(at, ">") {
+			partsB := splitTopLevelCommaList(rawB[len("STRUCT<") : len(rawB)-1])
+			partsA := splitTopLevelCommaList(rawA[len("STRUCT<") : len(rawA)-1])
+			if len(partsB) == 0 || len(partsB) != len(partsA) {
+				return false
+			}
+			for i := range partsB {
+				nameB, _, typeB, okB := splitDorisStructFieldEntry(partsB[i])
+				nameA, _, typeA, okA := splitDorisStructFieldEntry(partsA[i])
+				if !okB || !okA || nameB != nameA {
+					return false
+				}
+				if !IsSafeIcebergTypeEvolution(typeB, typeA) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	normalizeIcebergLeaf := func(raw string) string {
+		upper := strings.ToUpper(strings.TrimSpace(raw))
+		switch upper {
+		case "LONG":
+			return "BIGINT"
+		case "TIMESTAMPTZ", "TIMESTAMP":
+			return "DATETIME"
+		}
+		return upper
+	}
+	return IsSafeDorisTypeEvolution(normalizeIcebergLeaf(rawB), normalizeIcebergLeaf(rawA))
+}
+
 func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {
-	bt := strings.ToUpper(strings.TrimSpace(beforeType))
-	at := strings.ToUpper(strings.TrimSpace(afterType))
+	rawB := normalizeDorisListPrefix(beforeType)
+	rawA := normalizeDorisListPrefix(afterType)
+	bt := strings.ToUpper(rawB)
+	at := strings.ToUpper(rawA)
 	if bt == at {
 		return true
 	}
@@ -372,8 +528,8 @@ func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {
 
 	if strings.HasPrefix(bt, "ARRAY<") && strings.HasSuffix(bt, ">") {
 		if strings.HasPrefix(at, "ARRAY<") && strings.HasSuffix(at, ">") {
-			innerB := strings.TrimSuffix(strings.TrimPrefix(bt, "ARRAY<"), ">")
-			innerA := strings.TrimSuffix(strings.TrimPrefix(at, "ARRAY<"), ">")
+			innerB := rawB[len("ARRAY<") : len(rawB)-1]
+			innerA := rawA[len("ARRAY<") : len(rawA)-1]
 			return IsSafeDorisTypeEvolution(innerB, innerA)
 		}
 		return false
@@ -388,6 +544,15 @@ func IsSafeDorisTypeEvolution(beforeType, afterType string) bool {
 			if okB && okA {
 				return IsSafeDorisTypeEvolution(kB, kA) && IsSafeDorisTypeEvolution(kA, kB) && IsSafeDorisTypeEvolution(vB, vA)
 			}
+		}
+		return false
+	}
+
+	if strings.HasPrefix(bt, "STRUCT<") && strings.HasSuffix(bt, ">") {
+		if strings.HasPrefix(at, "STRUCT<") && strings.HasSuffix(at, ">") {
+			innerB := rawB[len("STRUCT<") : len(rawB)-1]
+			innerA := rawA[len("STRUCT<") : len(rawA)-1]
+			return isSafeDorisStructInnerEvolution(innerB, innerA)
 		}
 		return false
 	}
@@ -920,7 +1085,7 @@ func BuildIcebergAlterTableSQL(before, after DorisTableDescriptor, tenantSlug st
 		if beforeIce == "" || afterIce == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeIce != afterIce && !IsSafeDorisTypeEvolution(beforeIce, afterIce) {
+		if beforeIce != afterIce && !IsSafeIcebergTypeEvolution(beforeIce, afterIce) {
 			return nil, DorisEvolutionViolation{
 				Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
 				TableName:  after.TableName,
