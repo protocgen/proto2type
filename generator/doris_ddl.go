@@ -135,25 +135,53 @@ func splitTopLevelCommaList(s string) []string {
 	return parts
 }
 
-func convertDorisStructFields(rawInner string, conv func(string) string) (string, bool) {
+func splitDorisStructFieldEntry(part string) (string, string, string, bool) {
+	trimmed := strings.TrimSpace(part)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	if colonIdx := strings.IndexByte(trimmed, ':'); colonIdx > 0 {
+		prefix := strings.TrimSpace(trimmed[:colonIdx])
+		suffix := strings.TrimSpace(trimmed[colonIdx+1:])
+		if prefix != "" && suffix != "" && !strings.ContainsAny(prefix, " \t<(") {
+			return prefix, ":", suffix, true
+		}
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == ' ' || trimmed[i] == '\t' {
+			prefix := strings.TrimSpace(trimmed[:i])
+			suffix := strings.TrimSpace(trimmed[i+1:])
+			if prefix != "" && suffix != "" && !strings.ContainsAny(prefix, "<(:") {
+				return prefix, " ", suffix, true
+			}
+			break
+		}
+	}
+	return "", "", "", false
+}
+
+func convertDorisStructFieldsWithSep(rawInner, sep string, conv func(string) string) (string, bool) {
 	parts := splitTopLevelCommaList(rawInner)
 	if len(parts) == 0 {
 		return "", false
 	}
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
-		colonIdx := strings.IndexByte(part, ':')
-		if colonIdx <= 0 || colonIdx >= len(part)-1 {
+		fieldName, origSep, fieldType, ok := splitDorisStructFieldEntry(part)
+		if !ok {
 			return "", false
 		}
-		fieldName := strings.TrimSpace(part[:colonIdx])
-		fieldType := strings.TrimSpace(part[colonIdx+1:])
-		if fieldName == "" || fieldType == "" {
-			return "", false
+		useSep := sep
+		if useSep == "" {
+			useSep = origSep
 		}
-		out = append(out, fieldName+":"+conv(fieldType))
+		out = append(out, fieldName+useSep+conv(fieldType))
 	}
 	return "STRUCT<" + strings.Join(out, ",") + ">", true
+}
+
+func convertDorisStructFields(rawInner string, conv func(string) string) (string, bool) {
+	return convertDorisStructFieldsWithSep(rawInner, ":", conv)
 }
 
 // dorisColumnStarRocksDDLType maps a column's Doris/Iceberg type metadata to the
@@ -161,7 +189,7 @@ func convertDorisStructFields(rawInner string, conv func(string) string) (string
 //   - DATEV2 -> DATE
 //   - DATETIMEV2 / DATETIMEV2(p) -> DATETIME
 //   - DECIMALV3(p, s) -> DECIMAL(p, s)
-//   - TEXT -> STRING (and recursively inside ARRAY<T> / STRUCT<...>)
+//   - TEXT -> STRING (and recursively inside ARRAY<T> / MAP<K, V> / STRUCT<...>)
 func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
 	rawDT := strings.TrimSpace(dorisType)
 	dt := strings.ToUpper(rawDT)
@@ -192,9 +220,15 @@ func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
 		rawInner := rawDT[len("ARRAY<") : len(rawDT)-1]
 		return "ARRAY<" + dorisColumnStarRocksDDLType(rawInner, "") + ">"
 	}
+	if strings.HasPrefix(dt, "MAP<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("MAP<") : len(rawDT)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
+			return "MAP<" + dorisColumnStarRocksDDLType(k, "") + ", " + dorisColumnStarRocksDDLType(v, "") + ">"
+		}
+	}
 	if strings.HasPrefix(dt, "STRUCT<") && strings.HasSuffix(dt, ">") {
 		rawInner := rawDT[len("STRUCT<") : len(rawDT)-1]
-		if converted, ok := convertDorisStructFields(rawInner, func(ft string) string {
+		if converted, ok := convertDorisStructFieldsWithSep(rawInner, " ", func(ft string) string {
 			return dorisColumnStarRocksDDLType(ft, "")
 		}); ok {
 			return converted
@@ -231,9 +265,15 @@ func dorisColumnStarRocksDDLType(dorisType, icebergType string) string {
 		rawInner := it[len("ARRAY<") : len(it)-1]
 		return "ARRAY<" + dorisColumnStarRocksDDLType("", rawInner) + ">"
 	}
+	if strings.HasPrefix(upperIT, "MAP<") && strings.HasSuffix(upperIT, ">") {
+		rawInner := it[len("MAP<") : len(it)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
+			return "MAP<" + dorisColumnStarRocksDDLType("", k) + ", " + dorisColumnStarRocksDDLType("", v) + ">"
+		}
+	}
 	if strings.HasPrefix(upperIT, "STRUCT<") && strings.HasSuffix(upperIT, ">") {
 		rawInner := it[len("STRUCT<") : len(it)-1]
-		if converted, ok := convertDorisStructFields(rawInner, func(ft string) string {
+		if converted, ok := convertDorisStructFieldsWithSep(rawInner, " ", func(ft string) string {
 			return dorisColumnStarRocksDDLType("", ft)
 		}); ok {
 			return converted
@@ -751,7 +791,8 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 			upperType := strings.ToUpper(strings.TrimSpace(c.DorisType))
 			if c.DefaultValue != "" {
 				line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
-			} else if strings.HasPrefix(upperType, "ARRAY<") && !isDorisArrayStructType(upperType) && c.ColumnName != "embedding" {
+			} else if isDorisArrayStructType(upperType) {
+			} else if strings.HasPrefix(upperType, "ARRAY<") && c.ColumnName != "embedding" {
 				line += ` DEFAULT "[]"`
 			} else if c.ColumnName == "record_status" {
 				line += ` DEFAULT "ACTIVE"`
@@ -1017,7 +1058,8 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 			line += " NOT NULL"
 			if c.DefaultValue != "" {
 				line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
-			} else if strings.HasPrefix(srType, "ARRAY<") && !isDorisArrayStructType(srType) && c.ColumnName != "embedding" {
+			} else if isDorisArrayStructType(srType) {
+			} else if strings.HasPrefix(srType, "ARRAY<") && c.ColumnName != "embedding" {
 				line += ` DEFAULT "[]"`
 			} else if c.ColumnName == "record_status" {
 				line += ` DEFAULT "ACTIVE"`

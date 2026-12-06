@@ -56,17 +56,46 @@ func dorisColumnStarRocksHCLType(dorisType, icebergType string) string {
 	return lower
 }
 
+// normalizeSQLTypeExprCase uppercases SQL type keywords/names and parameters
+// while preserving STRUCT member identifier spelling.
+func normalizeSQLTypeExprCase(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	upper := strings.ToUpper(t)
+	if strings.HasPrefix(upper, "ARRAY<") && strings.HasSuffix(upper, ">") {
+		return "ARRAY<" + normalizeSQLTypeExprCase(t[len("ARRAY<"):len(t)-1]) + ">"
+	}
+	if strings.HasPrefix(upper, "LIST<") && strings.HasSuffix(upper, ">") {
+		return "LIST<" + normalizeSQLTypeExprCase(t[len("LIST<"):len(t)-1]) + ">"
+	}
+	if strings.HasPrefix(upper, "MAP<") && strings.HasSuffix(upper, ">") {
+		inner := t[len("MAP<") : len(t)-1]
+		if k, v, ok := splitIcebergTopLevelComma(inner); ok {
+			return "MAP<" + normalizeSQLTypeExprCase(k) + ", " + normalizeSQLTypeExprCase(v) + ">"
+		}
+	}
+	if strings.HasPrefix(upper, "STRUCT<") && strings.HasSuffix(upper, ">") {
+		inner := t[len("STRUCT<") : len(t)-1]
+		if converted, ok := convertDorisStructFieldsWithSep(inner, ":", normalizeSQLTypeExprCase); ok {
+			return converted
+		}
+	}
+	upper = strings.ReplaceAll(upper, ", ", ",")
+	upper = strings.ReplaceAll(upper, ",", ", ")
+	return upper
+}
+
 // hclAttrTypeToDorisType normalizes an Atlas HCL type expression (Doris or
-// StarRocks dialect) into canonical uppercase SQL type syntax.
+// StarRocks dialect) into canonical uppercase SQL type syntax while preserving
+// STRUCT field identifier casing.
 func hclAttrTypeToDorisType(rawType string) string {
 	t := strings.TrimSpace(rawType)
 	if len(t) >= 2 && t[0] == '"' && t[len(t)-1] == '"' {
 		t = strings.TrimSpace(t[1 : len(t)-1])
 	}
-	upper := strings.ToUpper(t)
-	upper = strings.ReplaceAll(upper, ", ", ",")
-	upper = strings.ReplaceAll(upper, ",", ", ")
-	return upper
+	return normalizeSQLTypeExprCase(t)
 }
 
 // normalizeParsedDorisHCLType converts a parsed Atlas HCL column type expression
@@ -83,7 +112,10 @@ func resolveDorisColumnDefaultValue(c DorisColumnDescriptor) (string, bool) {
 		if c.DefaultValue != "" {
 			return c.DefaultValue, true
 		}
-		if strings.HasPrefix(upperType, "ARRAY<") && !strings.HasPrefix(upperType, "ARRAY<STRUCT<") && c.ColumnName != "embedding" {
+		if isDorisArrayStructType(upperType) {
+			return "", false
+		}
+		if strings.HasPrefix(upperType, "ARRAY<") && c.ColumnName != "embedding" {
 			return "[]", true
 		}
 		if c.ColumnName == "record_status" {
@@ -1809,7 +1841,10 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tif c.DefaultValue != \"\" {")
 	g.P("\t\t\treturn c.DefaultValue, true")
 	g.P("\t\t}")
-	g.P("\t\tif ", stringsHasPrefix, "(upperType, \"ARRAY<\") && !", stringsHasPrefix, "(upperType, \"ARRAY<STRUCT<\") && c.ColumnName != \"embedding\" {")
+	g.P("\t\tif isDorisArrayStructType(upperType) {")
+	g.P("\t\t\treturn \"\", false")
+	g.P("\t\t}")
+	g.P("\t\tif ", stringsHasPrefix, "(upperType, \"ARRAY<\") && c.ColumnName != \"embedding\" {")
 	g.P("\t\t\treturn \"[]\", true")
 	g.P("\t\t}")
 	g.P("\t\tif c.ColumnName == \"record_status\" {")
@@ -2546,15 +2581,42 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 
+	g.P("func dorisNormalizeSQLTypeExprCase(raw string) string {")
+	g.P("\tt := ", stringsTrimSpace, "(raw)")
+	g.P("\tif t == \"\" {")
+	g.P("\t\treturn \"\"")
+	g.P("\t}")
+	g.P("\tupper := ", stringsToUpper, "(t)")
+	g.P("\tif ", stringsHasPrefix, "(upper, \"ARRAY<\") && ", stringsHasSuffix, "(upper, \">\") {")
+	g.P("\t\treturn \"ARRAY<\" + dorisNormalizeSQLTypeExprCase(t[len(\"ARRAY<\"):len(t)-1]) + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upper, \"LIST<\") && ", stringsHasSuffix, "(upper, \">\") {")
+	g.P("\t\treturn \"LIST<\" + dorisNormalizeSQLTypeExprCase(t[len(\"LIST<\"):len(t)-1]) + \">\"")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upper, \"MAP<\") && ", stringsHasSuffix, "(upper, \">\") {")
+	g.P("\t\tinner := t[len(\"MAP<\") : len(t)-1]")
+	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(inner); ok {")
+	g.P("\t\t\treturn \"MAP<\" + dorisNormalizeSQLTypeExprCase(k) + \", \" + dorisNormalizeSQLTypeExprCase(v) + \">\"")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(upper, \"STRUCT<\") && ", stringsHasSuffix, "(upper, \">\") {")
+	g.P("\t\tinner := t[len(\"STRUCT<\") : len(t)-1]")
+	g.P("\t\tif converted, ok := dorisConvertStructFieldsWithSep(inner, \":\", dorisNormalizeSQLTypeExprCase); ok {")
+	g.P("\t\t\treturn converted")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tupper = ", stringsReplaceAll, "(upper, \", \", \",\")")
+	g.P("\tupper = ", stringsReplaceAll, "(upper, \",\", \", \")")
+	g.P("\treturn upper")
+	g.P("}")
+	g.P()
+
 	g.P("func hclAttrTypeToDorisType(rawType string) string {")
 	g.P("\tt := ", stringsTrimSpace, "(rawType)")
 	g.P("\tif len(t) >= 2 && t[0] == '\"' && t[len(t)-1] == '\"' {")
 	g.P("\t\tt = ", stringsTrimSpace, "(t[1 : len(t)-1])")
 	g.P("\t}")
-	g.P("\tupper := ", stringsToUpper, "(t)")
-	g.P("\tupper = ", stringsReplaceAll, "(upper, \", \", \",\")")
-	g.P("\tupper = ", stringsReplaceAll, "(upper, \",\", \", \")")
-	g.P("\treturn upper")
+	g.P("\treturn dorisNormalizeSQLTypeExprCase(t)")
 	g.P("}")
 	g.P()
 

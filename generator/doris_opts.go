@@ -439,7 +439,11 @@ func parseSQLTypeSyntax(s string, pos int) (int, bool) {
 		}
 	case '<':
 		pos++
-		isStruct := strings.EqualFold(typeName, "STRUCT")
+		upperType := strings.ToUpper(typeName)
+		isStruct := upperType == "STRUCT"
+		isSingleArg := upperType == "ARRAY" || upperType == "LIST"
+		isMap := upperType == "MAP"
+		argCount := 0
 		for {
 			var ok bool
 			if isStruct {
@@ -453,11 +457,15 @@ func parseSQLTypeSyntax(s string, pos int) (int, bool) {
 			if !ok || pos >= len(s) {
 				return 0, false
 			}
+			argCount++
 			if s[pos] == '>' {
+				if isMap && argCount != 2 {
+					return 0, false
+				}
 				pos++
 				return pos, true
 			}
-			if s[pos] != ',' {
+			if s[pos] != ',' || isSingleArg || (isMap && argCount >= 2) {
 				return 0, false
 			}
 			pos++
