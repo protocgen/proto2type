@@ -200,13 +200,7 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 			m.Name, toCamelCase(o.FieldName), tsJoinQuoted(varKeys)))
 	}
 
-	objFn := "z.object"
-	strict := ""
-	if opts.TSStrict && opts.IsTSZodV4() {
-		objFn = "z.strictObject"
-	} else if opts.TSStrict {
-		strict = ".strict()"
-	}
+	objFn, strict := tsObjectSyntax(opts)
 
 	if recursive {
 		// For recursive types: emit a manual type alias first, then use z.lazy().
@@ -310,7 +304,7 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 	}
 
 	g.P()
-	generateTsFieldMask(g, m)
+	generateTsFieldMask(g, m, opts)
 }
 
 func emitOneofExclusivity(g *protogen.GeneratedFile, mName string, exclusiveOneofs []*DomainOneof, opts *Options) {
@@ -477,6 +471,9 @@ func tsOneofVariantZodType(v *OneofVariant, opts *Options) string {
 	case FieldKindScalar:
 		return tsScalarZodType(v.ScalarKind, opts)
 	case FieldKindMessage:
+		if t, ok := tsGoogleCommonZodType(v.MessageFullName, opts); ok {
+			return t
+		}
 		if v.NeedsBox {
 			return fmt.Sprintf("z.lazy(() => %sSchema)", v.TypeName)
 		}

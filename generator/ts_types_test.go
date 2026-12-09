@@ -183,3 +183,34 @@ func TestTSWKTZodType_V4(t *testing.T) {
 		t.Errorf("tsMapValueZodType(Any, v4) = %q", got)
 	}
 }
+
+func TestTSGoogleCommonTypes(t *testing.T) {
+	v3Strict := &Options{TSStrict: true, TSZodVersion: "v3"}
+	v4Strict := &Options{TSStrict: true, TSZodVersion: "v4"}
+
+	wantV3Date := "z.object({ year: z.number().int().default(0), month: z.number().int().default(0), day: z.number().int().default(0) }).strict()"
+	wantV4Date := "z.strictObject({ year: z.number().int().default(0), month: z.number().int().default(0), day: z.number().int().default(0) })"
+	wantV4Time := "z.strictObject({ hours: z.number().int().default(0), minutes: z.number().int().default(0), seconds: z.number().int().default(0), nanos: z.number().int().default(0) })"
+
+	dateField := &DomainField{Kind: FieldKindMessage, MessageTypeName: "Date", MessageFullName: "google.type.Date"}
+	timeField := &DomainField{Kind: FieldKindMessage, MessageTypeName: "TimeOfDay", MessageFullName: "google.type.TimeOfDay"}
+
+	if got := tsZodType(dateField, v3Strict); got != wantV3Date {
+		t.Errorf("v3 strict Date = %q, want %q", got, wantV3Date)
+	}
+	if got := tsZodType(dateField, v4Strict); got != wantV4Date {
+		t.Errorf("v4 strict Date = %q, want %q", got, wantV4Date)
+	}
+	if got := tsZodType(timeField, v4Strict); got != wantV4Time {
+		t.Errorf("v4 strict TimeOfDay = %q, want %q", got, wantV4Time)
+	}
+	if got := tsMapValueZodType(&MapTypeInfo{Kind: FieldKindMessage, MessageTypeName: "Date", MessageFullName: "google.type.Date"}, v4Strict); got != wantV4Date {
+		t.Errorf("map Date v4 = %q, want %q", got, wantV4Date)
+	}
+	if got := tsPlainBaseType(dateField, v4Strict); got != "{ year: number; month: number; day: number }" {
+		t.Errorf("plain Date = %q", got)
+	}
+	if got := tsPlainBaseType(timeField, v4Strict); got != "{ hours: number; minutes: number; seconds: number; nanos: number }" {
+		t.Errorf("plain TimeOfDay = %q", got)
+	}
+}

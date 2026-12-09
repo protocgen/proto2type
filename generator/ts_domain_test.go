@@ -499,3 +499,110 @@ func TestGenerateTypeScript_ZodV4(t *testing.T) {
 		}
 	})
 }
+
+func TestTsImportPath_CrossPackageAndTraversal(t *testing.T) {
+	opts := &Options{}
+
+	if got := tsImportPath("azra/acrlcsrworker/v1/a.proto", "azra/common/v1/audit.proto", opts); got != "../../common/v1/audit.type.js" {
+		t.Errorf("multi-level cross-package path = %q, want %q", got, "../../common/v1/audit.type.js")
+	}
+	if got := tsImportPath("azra/a/v1/a.proto", "../../etc/passwd.proto", opts); got != "./passwd.type.js" {
+		t.Errorf("traversal path = %q, want %q", got, "./passwd.type.js")
+	}
+	if got := tsImportPath("azra/a/v1/a.proto", "/etc/passwd.proto", opts); got != "./passwd.type.js" {
+		t.Errorf("absolute path = %q, want %q", got, "./passwd.type.js")
+	}
+}
+
+func TestCollectTSImports_ServicesAndGoogleCommon(t *testing.T) {
+	ir := &DomainFile{
+		SourcePath: "azra/patients/v1/patient_lifecycle.proto",
+		Messages: []*DomainMessage{
+			{
+				Fields: []*DomainField{
+					{
+						Kind:              FieldKindMessage,
+						MessageTypeName:   "Date",
+						MessageFullName:   "google.type.Date",
+						MessageSourcePath: "google/type/date.proto",
+					},
+					{
+						Kind:              FieldKindMessage,
+						MessageTypeName:   "TimeOfDay",
+						MessageFullName:   "google.type.TimeOfDay",
+						MessageSourcePath: "google/type/timeofday.proto",
+					},
+				},
+			},
+		},
+		Services: []*DomainService{
+			{
+				Name: "PatientService",
+				Methods: []*DomainMethod{
+					{
+						Name:             "ListPatients",
+						InputType:        "ListPatientsRequest",
+						InputSourcePath:  "azra/patients/v1/patient_worklist.proto",
+						OutputType:       "ListPatientsResponse",
+						OutputSourcePath: "azra/patients/v1/patient_worklist.proto",
+					},
+				},
+			},
+		},
+	}
+
+	got := collectTSImports(ir, &Options{}, nil)
+	if len(got) != 1 {
+		t.Fatalf("got %d imports, want 1 (%+v)", len(got), got)
+	}
+	if got[0].path != "./patient_worklist.type.js" {
+		t.Errorf("import path = %q, want %q", got[0].path, "./patient_worklist.type.js")
+	}
+	wantNames := []string{"ListPatientsRequest", "ListPatientsResponse"}
+	if len(got[0].names) != len(wantNames) || got[0].names[0] != wantNames[0] || got[0].names[1] != wantNames[1] {
+		t.Errorf("import names = %v, want %v (must be type-only, no *Schema)", got[0].names, wantNames)
+	}
+}
+
+func TestGenerateTsFieldMask_RequiredVsOptionalMessage(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+	gen := newPlugin(t, fds, []string{"user.proto"})
+	g := gen.NewGeneratedFile("fieldmask_test.type.ts", "")
+
+	dm := &DomainMessage{
+		Name: "Example",
+		Fields: []*DomainField{
+			{
+				Name:            "req_addr",
+				CamelName:       "reqAddr",
+				Kind:            FieldKindMessage,
+				MessageTypeName: "Address",
+				ValidateConstraints: &ValidateConstraints{
+					Required: true,
+				},
+			},
+			{
+				Name:            "opt_addr",
+				CamelName:       "optAddr",
+				Kind:            FieldKindMessage,
+				MessageTypeName: "Address",
+			},
+		},
+	}
+
+	generateTsFieldMask(g, dm, &Options{Validate: "true"})
+	out, err := g.Content()
+	if err != nil {
+		t.Fatalf("g.Content(): %v", err)
+	}
+	content := string(out)
+	if !strings.Contains(content, "if (src.reqAddr !== undefined) {") {
+		t.Errorf("expected required message field guard in FieldMask, got:\n%s", content)
+	}
+	if strings.Contains(content, "dst.reqAddr = src.reqAddr ? structuredClone(src.reqAddr) : undefined;") {
+		t.Errorf("required message field must not assign undefined, got:\n%s", content)
+	}
+	if !strings.Contains(content, "dst.optAddr = src.optAddr ? structuredClone(src.optAddr) : undefined;") {
+		t.Errorf("expected optional message field to preserve undefined fallback, got:\n%s", content)
+	}
+}

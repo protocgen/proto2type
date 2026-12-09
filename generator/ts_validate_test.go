@@ -597,3 +597,75 @@ func TestTsFieldZodExpr_WrapperString_V4(t *testing.T) {
 		t.Errorf("expected wrapper field to end with .nullish(), got %q", got)
 	}
 }
+
+func TestTsZodConstraints_FloatBoundsAndEnumNotInAndConst(t *testing.T) {
+	opts := &Options{TSZodVersion: "v4"}
+
+	t.Run("float and wrapper double bounds use typeof check", func(t *testing.T) {
+		for _, field := range []*DomainField{
+			{
+				Kind:       FieldKindScalar,
+				ScalarKind: protoreflect.FloatKind,
+				ValidateConstraints: &ValidateConstraints{
+					Gt:  strPtr("0"),
+					Lte: strPtr("100"),
+				},
+			},
+			{
+				Kind:       FieldKindScalar,
+				ScalarKind: protoreflect.DoubleKind,
+				ValidateConstraints: &ValidateConstraints{
+					Gte: strPtr("0"),
+					Lt:  strPtr("1000"),
+				},
+			},
+			{
+				Kind: FieldKindWrapperDouble,
+				ValidateConstraints: &ValidateConstraints{
+					Gte: strPtr("0"),
+				},
+			},
+		} {
+			got := tsZodConstraints(field, opts)
+			if !strings.Contains(got, `typeof v === "number"`) {
+				t.Errorf("expected typeof v === \"number\" guard, got %q", got)
+			}
+			for _, bad := range []string{".gt(", ".gte(", ".lt(", ".lte("} {
+				if strings.Contains(got, bad) {
+					t.Errorf("float/double must not use %q directly on ZodUnion, got %q", bad, got)
+				}
+			}
+		}
+	})
+
+	t.Run("enum not_in maps numbers to proto value names", func(t *testing.T) {
+		f := &DomainField{
+			Kind: FieldKindEnum,
+			EnumValueNames: map[int32]string{
+				0: "STATUS_UNSPECIFIED",
+				1: "STATUS_ACTIVE",
+			},
+			ValidateConstraints: &ValidateConstraints{
+				NotIn: []string{"0"},
+			},
+		}
+		got := tsZodConstraints(f, opts)
+		want := `.refine((v): boolean => !["STATUS_UNSPECIFIED"].includes(v), { message: "must not be one of [STATUS_UNSPECIFIED]" })`
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("string const returns explicit boolean to prevent literal narrowing", func(t *testing.T) {
+		c := `"1"`
+		f := &DomainField{
+			Kind:                FieldKindScalar,
+			ScalarKind:          protoreflect.StringKind,
+			ValidateConstraints: &ValidateConstraints{Const: &c},
+		}
+		got := tsZodConstraints(f, opts)
+		if !strings.Contains(got, `(v): boolean => v === "1"`) {
+			t.Errorf("expected explicit boolean return on string const refine, got %q", got)
+		}
+	})
+}

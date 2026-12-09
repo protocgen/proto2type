@@ -12,24 +12,37 @@ type tsImportEntry struct {
 	names []string // sorted list of identifiers to import
 }
 
+// isTSInlineGoogleCommonProto reports whether a proto file contains google.type
+// messages that are inlined as TypeScript types/Zod objects rather than imported.
+func isTSInlineGoogleCommonProto(sourcePath string) bool {
+	return sourcePath == "google/type/date.proto" || sourcePath == "google/type/timeofday.proto"
+}
+
 // collectTSImports scans the IR for cross-file type references and returns
 // grouped, deduplicated import entries sorted by path.
 func collectTSImports(ir *DomainFile, opts *Options, generatedPaths map[string]bool) []tsImportEntry {
 	// Map from proto source path → set of type names needed.
 	needed := make(map[string]map[string]bool)
 
-	addRef := func(sourcePath, typeName string) {
-		if sourcePath == "" || typeName == "" {
+	addTypeOnlyRef := func(sourcePath, typeName string) {
+		if sourcePath == "" || typeName == "" || isTSInlineGoogleCommonProto(sourcePath) {
 			return
 		}
 		if needed[sourcePath] == nil {
 			needed[sourcePath] = make(map[string]bool)
 		}
+		needed[sourcePath][typeName] = true
+	}
+
+	addRef := func(sourcePath, typeName string) {
+		if sourcePath == "" || typeName == "" || isTSInlineGoogleCommonProto(sourcePath) {
+			return
+		}
+		addTypeOnlyRef(sourcePath, typeName)
 		// In types-only mode, skip Schema imports (no Zod runtime).
 		if !opts.TSTypesOnly {
 			needed[sourcePath][typeName+"Schema"] = true
 		}
-		needed[sourcePath][typeName] = true
 	}
 
 	for _, m := range ir.Messages {
@@ -55,6 +68,18 @@ func collectTSImports(ir *DomainFile, opts *Options, generatedPaths map[string]b
 					addRef(v.SourcePath, v.TypeName)
 				}
 			}
+		}
+	}
+	for _, svc := range ir.Services {
+		if svc.Skip {
+			continue
+		}
+		for _, m := range svc.Methods {
+			if m.Skip || m.ClientStreaming || m.ServerStreaming {
+				continue
+			}
+			addTypeOnlyRef(m.InputSourcePath, m.InputType)
+			addTypeOnlyRef(m.OutputSourcePath, m.OutputType)
 		}
 	}
 
@@ -107,6 +132,10 @@ func tsImportPath(fromProto, toProto string, opts *Options) string {
 	// Clean the path first to normalize away embedded ".." components
 	// that could bypass the traversal check below.
 	toBase := path.Clean(strings.TrimSuffix(toProto, ".proto")) + importSuffix
+	// Guard against path traversal or absolute paths in toProto (H5).
+	if strings.HasPrefix(toProto, "/") || strings.HasPrefix(toBase, "..") || strings.HasPrefix(toBase, "/") {
+		return "./" + path.Base(toBase)
+	}
 
 	// Compute relative path using POSIX conventions (proto paths are always forward-slash).
 	// Split both into components and find common prefix.
@@ -133,13 +162,6 @@ func tsImportPath(fromProto, toProto string, opts *Options) string {
 	rel := strings.Join(relParts, "/")
 	if !strings.HasPrefix(rel, ".") {
 		rel = "./" + rel
-	}
-	// Security: Prevent excessive path traversal (H5).
-	// Note: protoc itself largely controls input paths, but a crafted source_path
-	// could theoretically escape the output directory.
-	if strings.HasPrefix(rel, "../../") {
-		// Just use the basename to be safe if it attempts to escape project root.
-		rel = "./" + toParts[len(toParts)-1]
 	}
 	return rel
 }

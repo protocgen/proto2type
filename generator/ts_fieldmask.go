@@ -6,7 +6,7 @@ import (
 )
 
 // generateTsFieldMask generates an applyFieldMask function for a TS domain message.
-func generateTsFieldMask(g *protogen.GeneratedFile, dm *DomainMessage) {
+func generateTsFieldMask(g *protogen.GeneratedFile, dm *DomainMessage, opts *Options) {
 	hasFields := false
 	for _, f := range dm.Fields {
 		if f.Computed == nil {
@@ -32,13 +32,13 @@ func generateTsFieldMask(g *protogen.GeneratedFile, dm *DomainMessage) {
 			oneof := findOneof(dm, f.OneofTypeName)
 			for _, v := range oneof.Variants {
 				g.P("      case \"", v.ProtoName, "\":")
-				emitTsFieldAssign(g, toCamelCase(v.ProtoName), v.Kind, false, false, v.ScalarKind)
+				emitTsFieldAssign(g, toCamelCase(v.ProtoName), v.Kind, false, false, true, v.ScalarKind)
 				g.P("        break;")
 			}
 			continue
 		}
 		g.P("      case \"", f.Name, "\":")
-		emitTsFieldAssign(g, f.CamelName, f.Kind, f.Repeated, f.IsMap, f.ScalarKind)
+		emitTsFieldAssign(g, f.CamelName, f.Kind, f.Repeated, f.IsMap, tsFieldNeedsOptional(f, opts), f.ScalarKind)
 		g.P("        break;")
 	}
 
@@ -47,7 +47,7 @@ func generateTsFieldMask(g *protogen.GeneratedFile, dm *DomainMessage) {
 	g.P("}")
 }
 
-func emitTsFieldAssign(g *protogen.GeneratedFile, camelName string, kind FieldKind, repeated, isMap bool, scalarKind protoreflect.Kind) {
+func emitTsFieldAssign(g *protogen.GeneratedFile, camelName string, kind FieldKind, repeated, isMap, isOptional bool, scalarKind protoreflect.Kind) {
 	if isMap {
 		g.P("        dst.", camelName, " = src.", camelName, " ? structuredClone(src.", camelName, ") : {};")
 	} else if repeated {
@@ -57,7 +57,13 @@ func emitTsFieldAssign(g *protogen.GeneratedFile, camelName string, kind FieldKi
 			g.P("        dst.", camelName, " = src.", camelName, " ? [...src.", camelName, "] : [];")
 		}
 	} else if kind == FieldKindMessage || kind == FieldKindStruct || kind == FieldKindListValue || kind == FieldKindValue || kind == FieldKindAny || kind == FieldKindEmpty {
-		g.P("        dst.", camelName, " = src.", camelName, " ? structuredClone(src.", camelName, ") : undefined;")
+		if isOptional {
+			g.P("        dst.", camelName, " = src.", camelName, " ? structuredClone(src.", camelName, ") : undefined;")
+		} else {
+			g.P("        if (src.", camelName, " !== undefined) {")
+			g.P("          dst.", camelName, " = structuredClone(src.", camelName, ");")
+			g.P("        }")
+		}
 	} else {
 		// Scalars (including bytes, which are base64 strings in TS) are directly assigned.
 		g.P("        dst.", camelName, " = src.", camelName, ";")

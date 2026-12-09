@@ -209,7 +209,7 @@ func tsStringConstraints(f *DomainField, opts *Options, vc *ValidateConstraints)
 		if msgVal == "" {
 			msgVal = "<empty string>"
 		}
-		parts = append(parts, fmt.Sprintf(`.refine(v => v === %s, { message: "must be exactly %s" })`, *vc.Const, msgVal))
+		parts = append(parts, fmt.Sprintf(`.refine((v): boolean => v === %s, { message: "must be exactly %s" })`, *vc.Const, msgVal))
 	}
 	if vc.Prefix != "" {
 		nativeParts = append(nativeParts, fmt.Sprintf(".startsWith(%s)", strconv.Quote(vc.Prefix)))
@@ -233,23 +233,16 @@ func tsStringConstraints(f *DomainField, opts *Options, vc *ValidateConstraints)
 		}
 	}
 	if len(vc.In) > 0 {
-		vals := strings.Join(vc.In, ", ")
-		// Strip outer quotes from each value for human-readable message
-		var msgVals []string
-		for _, v := range vc.In {
-			msgVals = append(msgVals, strings.Trim(v, `"`))
+		exprVals, msgVals := tsResolveInValues(f, vc.In)
+		if len(exprVals) > 0 {
+			parts = append(parts, fmt.Sprintf(`.refine((v): boolean => [%s].includes(v), { message: "must be one of [%s]" })`, strings.Join(exprVals, ", "), strings.Join(msgVals, ", ")))
 		}
-		msgStr := strings.Join(msgVals, ", ")
-		parts = append(parts, fmt.Sprintf(`.refine(v => [%s].includes(v), { message: "must be one of [%s]" })`, vals, msgStr))
 	}
 	if len(vc.NotIn) > 0 {
-		vals := strings.Join(vc.NotIn, ", ")
-		var msgVals []string
-		for _, v := range vc.NotIn {
-			msgVals = append(msgVals, strings.Trim(v, `"`))
+		exprVals, msgVals := tsResolveInValues(f, vc.NotIn)
+		if len(exprVals) > 0 {
+			parts = append(parts, fmt.Sprintf(`.refine((v): boolean => ![%s].includes(v), { message: "must not be one of [%s]" })`, strings.Join(exprVals, ", "), strings.Join(msgVals, ", ")))
 		}
-		msgStr := strings.Join(msgVals, ", ")
-		parts = append(parts, fmt.Sprintf(`.refine(v => ![%s].includes(v), { message: "must not be one of [%s]" })`, vals, msgStr))
 	}
 
 	// Emit native ZodString methods first, then .refine() methods.
@@ -281,6 +274,8 @@ func tsNumericConstraints(f *DomainField, opts *Options, vc *ValidateConstraints
 
 	isBigInt := opts.TSInt64Style == "bigint" && (isInt64Kind || isWrapperInt64Kind)
 	isInt64String := opts.TSInt64Style != "bigint" && (isInt64Kind || isWrapperInt64Kind)
+	isFloatOrDouble := (f.Kind == FieldKindScalar && (f.ScalarKind == protoreflect.FloatKind || f.ScalarKind == protoreflect.DoubleKind)) ||
+		f.Kind == FieldKindWrapperFloat || f.Kind == FieldKindWrapperDouble
 
 	numConstraint := func(op string, val *string, opName string) {
 		if val == nil {
@@ -294,9 +289,11 @@ func tsNumericConstraints(f *DomainField, opts *Options, vc *ValidateConstraints
 			parts = append(parts, fmt.Sprintf(`.refine(v => { try { return BigInt(v) %s %sn; } catch { return false; } }, { message: "must be %s %s" })`, op, *val, opName, *val))
 		} else if isBigInt {
 			parts = append(parts, fmt.Sprintf(`.refine(v => v %s %sn, { message: "must be %s %s" })`, op, *val, opName, *val))
+		} else if isFloatOrDouble {
+			parts = append(parts, fmt.Sprintf(`.refine((v): boolean => typeof v === "number" && v %s %s, { message: "must be %s %s" })`, op, *val, opName, *val))
 		} else {
 			if op == "===" {
-				parts = append(parts, fmt.Sprintf(`.refine(v => v === %s, { message: "must be %s %s" })`, *val, opName, *val))
+				parts = append(parts, fmt.Sprintf(`.refine((v): boolean => v === %s, { message: "must be %s %s" })`, *val, opName, *val))
 			} else {
 				// use zod native gt/gte/lt/lte for normal numbers
 				zodOp := ""
@@ -368,10 +365,36 @@ func tsOneofVariantZodConstraints(v *OneofVariant, opts *Options) string {
 	f := &DomainField{
 		Kind:                FieldKindScalar,
 		ScalarKind:          v.ScalarKind,
+		EnumValueNames:      v.EnumValueNames,
 		ValidateConstraints: vc,
 	}
 	if v.Kind != FieldKindScalar {
 		f.Kind = v.Kind
 	}
 	return tsZodConstraints(f, opts)
+}
+
+// tsResolveInValues resolves buf.validate in/not_in literals for TypeScript/Zod.
+// Enum constraints arrive as numeric enum values (e.g. "0") and are mapped to
+// proto value names (e.g. "\"STATUS_UNSPECIFIED\"") matching the TS enum schema.
+func tsResolveInValues(f *DomainField, rawVals []string) (exprVals []string, msgVals []string) {
+	if f.Kind != FieldKindEnum {
+		for _, v := range rawVals {
+			exprVals = append(exprVals, v)
+			msgVals = append(msgVals, strings.Trim(v, `"`))
+		}
+		return exprVals, msgVals
+	}
+	for _, raw := range rawVals {
+		if num, err := strconv.ParseInt(raw, 10, 32); err == nil {
+			if name, ok := f.EnumValueNames[int32(num)]; ok {
+				exprVals = append(exprVals, strconv.Quote(name))
+				msgVals = append(msgVals, name)
+			}
+			continue
+		}
+		exprVals = append(exprVals, raw)
+		msgVals = append(msgVals, strings.Trim(raw, `"`))
+	}
+	return exprVals, msgVals
 }

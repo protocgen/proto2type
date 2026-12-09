@@ -68,6 +68,18 @@ func tsPlainType(f *DomainField, opts *Options) string {
 	return base
 }
 
+// tsGoogleCommonPlainType returns inline TypeScript structural types for
+// google.type.* messages that are not emitted as standalone .type.ts modules.
+func tsGoogleCommonPlainType(fullName string) (string, bool) {
+	switch fullName {
+	case "google.type.Date":
+		return "{ year: number; month: number; day: number }", true
+	case "google.type.TimeOfDay":
+		return "{ hours: number; minutes: number; seconds: number; nanos: number }", true
+	}
+	return "", false
+}
+
 // tsPlainBaseType returns the plain TS type for a field's base type.
 func tsPlainBaseType(f *DomainField, opts *Options) string {
 	switch {
@@ -76,6 +88,9 @@ func tsPlainBaseType(f *DomainField, opts *Options) string {
 	case f.Kind == FieldKindEnum:
 		return f.EnumTypeName
 	case f.Kind == FieldKindMessage:
+		if t, ok := tsGoogleCommonPlainType(f.MessageFullName); ok {
+			return t
+		}
 		return f.MessageTypeName
 	case f.Kind == FieldKindTimestamp:
 		return "string"
@@ -169,6 +184,9 @@ func tsMapValuePlainType(info *MapTypeInfo, opts *Options) string {
 	case FieldKindEnum:
 		return info.EnumTypeName
 	case FieldKindMessage:
+		if t, ok := tsGoogleCommonPlainType(info.MessageFullName); ok {
+			return t
+		}
 		return info.MessageTypeName
 	default:
 		return "unknown"
@@ -181,6 +199,9 @@ func tsPlainOneofVariantType(v *OneofVariant, opts *Options) string {
 	case FieldKindScalar:
 		return tsPlainScalarType(v.ScalarKind, opts)
 	case FieldKindMessage:
+		if t, ok := tsGoogleCommonPlainType(v.MessageFullName); ok {
+			return t
+		}
 		return v.TypeName
 	case FieldKindEnum:
 		return v.TypeName
