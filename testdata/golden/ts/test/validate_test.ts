@@ -1,4 +1,5 @@
-import { z } from 'zod';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { UserSchema, CategorySchema } from '../gen/user.type.js';
 import { UserSchema as UserValidateSchema } from '../gen/user_validate.type.js';
 import { UserSchema as UserBigIntSchema } from '../gen/user_bigint.type.js';
@@ -285,53 +286,13 @@ assert('zod v4 TreeNode recursive strict validation', () => {
   return ok.success && !badChild.success;
 });
 
-// Strict CSP mode (z.config({ jitless: true }))
-assert('zod v4 jitless mode validates generated schemas and v4 primitives', () => {
-  z.config({ jitless: true });
-
-  const userOk = UserZodV4Schema.safeParse({
-    displayName: 'CSP User',
-    email: 'csp@example.com',
-    roles: ['viewer'],
-    createdAt: '2026-12-09T10:00:00+02:00',
+// Strict CSP mode (z.config({ jitless: true })) in a fresh process before schema construction
+assert('zod v4 jitless mode validates generated schemas in a fresh CSP-restricted process', () => {
+  const jitlessScript = fileURLToPath(new URL('./validate_jitless_test.js', import.meta.url));
+  execFileSync(process.execPath, ['--disallow-code-generation-from-strings', jitlessScript], {
+    stdio: 'pipe',
   });
-  const catOk = CategoryZodV4Schema.safeParse({
-    name: 'root',
-    children: [{ name: 'leaf', children: [] }],
-  });
-  const docOk = DocumentSchema.safeParse({
-    id: 'doc-csp',
-    extension: { '@type': 'type.googleapis.com/example.Ext', nested: 'ok' },
-  });
-  const eventOk = EventSchema.safeParse({ id: 'e-csp', priorityChange: Priority.PRIORITY_HIGH });
-  const notifBad = NotificationSchema.safeParse({ id: 'n-csp', email: 'a@b.com', sms: '555' });
-  const treeOk = TreeNodeSchema.safeParse({ value: 'root', children: [{ value: 'c', children: [] }] });
-  const prioBad = PrioritySchema.safeParse('BAD');
-  const ipv4Ok = z.ipv4().safeParse('192.168.1.1').success;
-  const ipv6Ok = z.ipv6().safeParse('2001:0db8:85a3::8a2e:0370:7334').success;
-  const ipBad = !z.ipv4().safeParse('999.999.999.999').success && !z.ipv6().safeParse('999.999.999.999').success;
-  const urlOk = z.url({ protocol: /^https?$/i }).safeParse('https://example.com').success;
-  const urlJsBad = !z.url({ protocol: /^https?$/i }).safeParse('javascript:alert(1)').success;
-  const anySchema = z.looseObject({ '@type': z.string() });
-  const anyParsed = anySchema.safeParse({ '@type': 'type.googleapis.com/test', extra: 42 });
-
-  return (
-    userOk.success &&
-    catOk.success &&
-    docOk.success &&
-    docOk.data.extension?.['nested'] === 'ok' &&
-    eventOk.success &&
-    !notifBad.success &&
-    treeOk.success &&
-    !prioBad.success &&
-    ipv4Ok &&
-    ipv6Ok &&
-    ipBad &&
-    urlOk &&
-    urlJsBad &&
-    anyParsed.success &&
-    anyParsed.data.extra === 42
-  );
+  return true;
 });
 
 console.log(`\n1..${total}`);
