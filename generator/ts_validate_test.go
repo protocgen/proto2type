@@ -520,3 +520,32 @@ func TestTsZodConstraints_PatternSafeQuantifier(t *testing.T) {
 		t.Error("safe pattern should NOT emit WARN")
 	}
 }
+
+func TestTsZodConstraints_StringField_V4(t *testing.T) {
+	f := &DomainField{
+		Kind:       FieldKindScalar,
+		ScalarKind: protoreflect.StringKind,
+		ValidateConstraints: &ValidateConstraints{
+			MinLength: uint64Ptr(3),
+			MaxLength: uint64Ptr(100),
+			Email:     true,
+			URI:       true,
+			UUID:      true,
+			IP:        true,
+			Pattern:   "^[a-z]+$",
+		},
+	}
+	opts := &Options{TSZodVersion: "v4"}
+	got := tsZodConstraints(f, opts)
+
+	expected := `.regex(new RegExp("^[a-z]+$", "u"), { message: "must match pattern" }).refine(v => [...v].length >= 3, { message: "must be at least 3 characters" }).refine(v => [...v].length <= 100, { message: "must be at most 100 characters" }).refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" }).refine(v => v === "" || z.url({ protocol: /^https?$/i }).safeParse(v).success, { message: "must be a valid http(s) URL" }).refine(v => v === "" || z.uuid().safeParse(v).success, { message: "must be a valid uuid" }).refine(v => v === "" || z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success, { message: "must be a valid ip" })`
+	if got != expected {
+		t.Errorf("got %q, want %q", got, expected)
+	}
+
+	for _, deprecated := range []string{"z.string().ip()", "z.string().email()", "z.string().url()", "z.string().uuid()"} {
+		if strings.Contains(got, deprecated) {
+			t.Errorf("Zod v4 output must not contain %q, got %s", deprecated, got)
+		}
+	}
+}

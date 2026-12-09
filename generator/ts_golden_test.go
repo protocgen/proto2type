@@ -40,6 +40,7 @@ func TestTSGoldenUpdate(t *testing.T) {
 		{"validate", &Options{Lang: "ts", Domain: true, Validate: "true"}, "../testdata/golden/ts/gen/user_validate.type.ts"},
 		{"types_only", &Options{Lang: "ts", Domain: true, TSTypesOnly: true}, "../testdata/golden/ts/gen/user_types_only.type.ts"},
 		{"strict", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, TSZodImport: "zod"}, "../testdata/golden/ts/gen/user_strict.type.ts"},
+		{"zod_v4", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, Validate: "true", TSZodImport: "zod", TSZodVersion: "v4"}, "../testdata/golden/ts/gen/user_zod_v4.type.ts"},
 	}
 
 	if err := os.MkdirAll("../testdata/golden/ts/gen", 0755); err != nil {
@@ -197,5 +198,53 @@ func TestTSGoldenStrict(t *testing.T) {
 	// Verify .strict() is present on all z.object schemas.
 	if !strings.Contains(content, ".strict()") {
 		t.Error("strict golden output should contain .strict()")
+	}
+}
+
+func TestTSGoldenZodV4(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+	gen := newPlugin(t, fds, []string{"user.proto"})
+	opts := &Options{
+		Lang:            "typescript",
+		Domain:          true,
+		TSExplicitTypes: true,
+		TSStrict:        true,
+		Validate:        "true",
+		TSZodImport:     "zod",
+		TSZodVersion:    "v4",
+	}
+	for _, f := range gen.Files {
+		if f.Generate {
+			if err := generateTypeScript(gen, f, opts); err != nil {
+				t.Fatalf("generateTypeScript: %v", err)
+			}
+		}
+	}
+	content := extractTSOutput(t, gen)
+	golden, err := os.ReadFile("../testdata/golden/ts/gen/user_zod_v4.type.ts")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	assertGoldenMatch(t, content, string(golden))
+
+	for _, want := range []string{"z.strictObject(", "z.email()", "z.iso.datetime({ offset: true })", `code: "custom"`} {
+		if !strings.Contains(content, want) {
+			t.Errorf("zod_v4 golden output should contain %q", want)
+		}
+	}
+	for _, deprecated := range []string{
+		"z.string().email(",
+		"z.string().url(",
+		"z.string().uuid(",
+		"z.string().ip(",
+		"z.string().datetime(",
+		".passthrough()",
+		".strict()",
+		"z.nativeEnum(",
+		"z.ZodIssueCode.",
+	} {
+		if strings.Contains(content, deprecated) {
+			t.Errorf("zod_v4 golden output must not contain deprecated/removed v3 API %q", deprecated)
+		}
 	}
 }

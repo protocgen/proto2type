@@ -81,10 +81,11 @@ When `lang=typescript`:
 | `ts_enum_style` | `enum` | TypeScript: enum style (enum, native) |
 | `ts_explicit_types` | `true` | TypeScript: emit explicit interface types |
 | `ts_zod_import` | `zod` | TypeScript: Zod import path |
+| `ts_zod_version` | `v3` | TypeScript: Zod version target (v3, v4) |
 | `ts_types_only` | `false` | TypeScript: emit plain types without Zod |
 | `ts_strict` | `false` | TypeScript: append .strict() to reject unknown fields |
 | `ts_output_suffix` | `.type` | TypeScript: output file suffix (default .type) |
-| `ts_preset` | _(none)_ | TypeScript: preset (zod-strict, types-only) |
+| `ts_preset` | _(none)_ | TypeScript: preset (zod-strict, zod-v4-strict, types-only) |
 
 ##### Python Plugin Options
 
@@ -274,10 +275,11 @@ When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}
 | `ts_enum_style` | `enum` | TypeScript: enum style (enum, native) |
 | `ts_explicit_types` | `true` | TypeScript: emit explicit interface types |
 | `ts_zod_import` | `zod` | TypeScript: Zod import path |
+| `ts_zod_version` | `v3` | TypeScript: Zod version target (v3, v4) |
 | `ts_types_only` | `false` | TypeScript: emit plain types without Zod |
 | `ts_strict` | `false` | TypeScript: append .strict() to reject unknown fields |
 | `ts_output_suffix` | `.type` | TypeScript: output file suffix (default .type) |
-| `ts_preset` | _(none)_ | TypeScript: preset (zod-strict, types-only) |
+| `ts_preset` | _(none)_ | TypeScript: preset (zod-strict, zod-v4-strict, types-only) |
 | `debug` | `false` | emit IR debug information to stderr |
 
 ## Proto Options

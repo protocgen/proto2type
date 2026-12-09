@@ -110,14 +110,14 @@ func tsZodConstraints(f *DomainField, opts *Options) string {
 	}
 
 	var parts []string
-	parts = append(parts, tsStringConstraints(f, vc))
+	parts = append(parts, tsStringConstraints(f, opts, vc))
 	parts = append(parts, tsNumericConstraints(f, opts, vc))
 	// Repeated and Map constraints are applied at the collection level in ts_domain.go
 
 	return strings.Join(parts, "")
 }
 
-func tsStringConstraints(f *DomainField, vc *ValidateConstraints) string {
+func tsStringConstraints(f *DomainField, opts *Options, vc *ValidateConstraints) string {
 	// Split into two groups: ZodString-native methods (which must come first
 	// since they return ZodString), then .refine() methods (which return ZodEffects).
 	var nativeParts []string // .email(), .uuid(), .regex(), .startsWith(), etc.
@@ -147,16 +147,28 @@ func tsStringConstraints(f *DomainField, vc *ValidateConstraints) string {
 	}
 	if vc.Email {
 		// proto3: skip format check on zero-value (empty string) to match Go/Kotlin behavior.
-		parts = append(parts, `.refine(v => v === "" || z.string().email().safeParse(v).success, { message: "must be a valid email" })`)
+		if opts.IsTSZodV4() {
+			parts = append(parts, `.refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" })`)
+		} else {
+			parts = append(parts, `.refine(v => v === "" || z.string().email().safeParse(v).success, { message: "must be a valid email" })`)
+		}
 	}
 	if vc.URI {
 		// proto3: skip format check on zero-value (empty string) to match Go/Kotlin behavior.
 		// Restrict to http/https schemes to prevent XSS (javascript:) and SSRF (file:, data:).
-		parts = append(parts, `.refine(v => v === "" || (z.string().url().safeParse(v).success && /^https?:\/\//i.test(v)), { message: "must be a valid http(s) URL" })`)
+		if opts.IsTSZodV4() {
+			parts = append(parts, `.refine(v => v === "" || z.url({ protocol: /^https?$/i }).safeParse(v).success, { message: "must be a valid http(s) URL" })`)
+		} else {
+			parts = append(parts, `.refine(v => v === "" || (z.string().url().safeParse(v).success && /^https?:\/\//i.test(v)), { message: "must be a valid http(s) URL" })`)
+		}
 	}
 	if vc.UUID {
 		// proto3: skip format check on zero-value (empty string) to match Go/Kotlin behavior.
-		parts = append(parts, `.refine(v => v === "" || z.string().uuid().safeParse(v).success, { message: "must be a valid uuid" })`)
+		if opts.IsTSZodV4() {
+			parts = append(parts, `.refine(v => v === "" || z.uuid().safeParse(v).success, { message: "must be a valid uuid" })`)
+		} else {
+			parts = append(parts, `.refine(v => v === "" || z.string().uuid().safeParse(v).success, { message: "must be a valid uuid" })`)
+		}
 	}
 	if vc.Pattern != "" {
 		// Validate pattern with Go's RE2 engine (linear-time guarantee) to prevent ReDoS.
@@ -214,7 +226,11 @@ func tsStringConstraints(f *DomainField, vc *ValidateConstraints) string {
 	}
 	if vc.IP {
 		// proto3: skip format check on zero-value (empty string) to match Go/Kotlin behavior.
-		parts = append(parts, `.refine(v => v === "" || z.string().ip().safeParse(v).success, { message: "must be a valid ip" })`)
+		if opts.IsTSZodV4() {
+			parts = append(parts, `.refine(v => v === "" || z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success, { message: "must be a valid ip" })`)
+		} else {
+			parts = append(parts, `.refine(v => v === "" || z.string().ip().safeParse(v).success, { message: "must be a valid ip" })`)
+		}
 	}
 	if len(vc.In) > 0 {
 		vals := strings.Join(vc.In, ", ")

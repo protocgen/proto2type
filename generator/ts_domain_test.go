@@ -410,4 +410,92 @@ func TestGenerateTypeScript_Negative(t *testing.T) {
 			t.Errorf("unexpected error message: %v", err)
 		}
 	})
+
+	t.Run("invalid ts_zod_version", func(t *testing.T) {
+		opts := &Options{
+			TSZodVersion: "v99",
+		}
+		err := generateTypeScript(nil, nil, opts)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), "invalid ts_zod_version") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+}
+
+func TestGenerateTypeScript_ZodV4(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+
+	t.Run("native enum style uses z.enum", func(t *testing.T) {
+		gen := newPlugin(t, fds, []string{"user.proto"})
+		opts := &Options{
+			Lang:         "typescript",
+			Domain:       true,
+			TSEnumStyle:  "native",
+			TSZodVersion: "v4",
+		}
+		for _, f := range gen.Files {
+			if f.Generate {
+				if err := generateTypeScript(gen, f, opts); err != nil {
+					t.Fatalf("generateTypeScript: %v", err)
+				}
+			}
+		}
+		content := extractTSOutput(t, gen)
+		if !strings.Contains(content, "z.enum(UserStatus)") {
+			t.Errorf("expected z.enum(UserStatus) in v4 native enum mode")
+		}
+		if strings.Contains(content, "z.nativeEnum(") {
+			t.Errorf("unexpected z.nativeEnum( in v4 mode")
+		}
+	})
+
+	t.Run("strict mode uses z.strictObject and v4 oneof issue code", func(t *testing.T) {
+		gen := newPlugin(t, fds, []string{"user.proto"})
+		opts := &Options{
+			Lang:            "typescript",
+			Domain:          true,
+			TSExplicitTypes: true,
+			TSStrict:        true,
+			TSZodVersion:    "v4",
+		}
+		for _, f := range gen.Files {
+			if f.Generate {
+				if err := generateTypeScript(gen, f, opts); err != nil {
+					t.Fatalf("generateTypeScript: %v", err)
+				}
+			}
+		}
+		content := extractTSOutput(t, gen)
+		if !strings.Contains(content, "z.strictObject({") {
+			t.Errorf("expected z.strictObject({ in v4 strict mode")
+		}
+		if !strings.Contains(content, "z.lazy(() => z.strictObject({") {
+			t.Errorf("expected recursive z.lazy(() => z.strictObject({ in v4 strict mode")
+		}
+		if strings.Contains(content, ".strict()") {
+			t.Errorf("unexpected .strict() in v4 strict mode")
+		}
+		if !strings.Contains(content, `code: "custom",`) {
+			t.Errorf(`expected code: "custom" in v4 oneof superRefine`)
+		}
+		if strings.Contains(content, "z.ZodIssueCode.") {
+			t.Errorf("unexpected z.ZodIssueCode. in v4 mode")
+		}
+	})
+
+	t.Run("oneof variants in v4 mode", func(t *testing.T) {
+		opts := &Options{TSEnumStyle: "native", TSZodVersion: "v4"}
+		if got := tsOneofVariantZodType(&OneofVariant{Kind: FieldKindEnum, TypeName: "MyEnum"}, opts); got != "z.enum(MyEnum)" {
+			t.Errorf("enum oneof variant = %q, want z.enum(MyEnum)", got)
+		}
+		if got := tsOneofVariantZodType(&OneofVariant{Kind: FieldKindTimestamp}, opts); got != "z.iso.datetime({ offset: true })" {
+			t.Errorf("timestamp oneof variant = %q, want z.iso.datetime({ offset: true })", got)
+		}
+		if got := tsOneofVariantZodType(&OneofVariant{Kind: FieldKindAny}, opts); got != `z.looseObject({ "@type": z.string() })` {
+			t.Errorf("any oneof variant = %q, want z.looseObject(...)", got)
+		}
+	})
 }

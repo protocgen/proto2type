@@ -152,3 +152,34 @@ func TestTsMapValueZodType(t *testing.T) {
 		})
 	}
 }
+
+func TestTSWKTZodType_V4(t *testing.T) {
+	opts := &Options{TSZodVersion: "v4"}
+
+	tests := []struct {
+		kind FieldKind
+		want string
+	}{
+		{FieldKindTimestamp, "z.iso.datetime({ offset: true })"},
+		{FieldKindAny, `z.looseObject({ "@type": z.string() })`},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%v", tt.kind), func(t *testing.T) {
+			got, ok := tsWKTZodType(tt.kind, opts)
+			if !ok {
+				t.Fatalf("tsWKTZodType(%v) returned false", tt.kind)
+			}
+			if got != tt.want {
+				t.Errorf("tsWKTZodType(%v, v4) = %q, want %q", tt.kind, got, tt.want)
+			}
+		})
+	}
+
+	if got := tsMapValueZodType(&MapTypeInfo{Kind: FieldKindTimestamp}, opts); got != "z.iso.datetime({ offset: true })" {
+		t.Errorf("tsMapValueZodType(Timestamp, v4) = %q", got)
+	}
+	if got := tsMapValueZodType(&MapTypeInfo{Kind: FieldKindAny}, opts); got != `z.looseObject({ "@type": z.string() })` {
+		t.Errorf("tsMapValueZodType(Any, v4) = %q", got)
+	}
+}

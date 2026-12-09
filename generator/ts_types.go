@@ -64,6 +64,9 @@ func tsScalarZodType(k protoreflect.Kind, opts *Options) string {
 func tsWKTZodType(k FieldKind, opts *Options) (string, bool) {
 	switch k {
 	case FieldKindTimestamp:
+		if opts.IsTSZodV4() {
+			return "z.iso.datetime({ offset: true })", true
+		}
 		return "z.string().datetime({ offset: true })", true
 	case FieldKindDuration:
 		return `z.string().regex(new RegExp("^-?[0-9]+(\\.[0-9]+)?s$"), { message: "must be a valid Duration (e.g. '1.5s')" })`, true
@@ -100,6 +103,9 @@ func tsWKTZodType(k FieldKind, opts *Options) (string, bool) {
 	case FieldKindEmpty:
 		return "z.record(z.string(), z.never())", true
 	case FieldKindAny:
+		if opts.IsTSZodV4() {
+			return `z.looseObject({ "@type": z.string() })`, true
+		}
 		return `z.object({ "@type": z.string() }).passthrough()`, true
 	}
 	return "", false

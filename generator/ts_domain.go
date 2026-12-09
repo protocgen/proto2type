@@ -13,6 +13,9 @@ import (
 
 // generateTypeScript generates TypeScript/Zod output for a proto file.
 func generateTypeScript(gen *protogen.Plugin, file *protogen.File, opts *Options) error {
+	if opts.TSZodVersion != "" && opts.TSZodVersion != "v3" && opts.TSZodVersion != "v4" {
+		return fmt.Errorf("proto2type: invalid ts_zod_version %q (must be \"v3\" or \"v4\")", opts.TSZodVersion)
+	}
 	if opts.Backend != "" {
 		return fmt.Errorf("proto2type: TypeScript does not support backend %q", opts.Backend)
 	}
@@ -197,6 +200,14 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 			m.Name, toCamelCase(o.FieldName), tsJoinQuoted(varKeys)))
 	}
 
+	objFn := "z.object"
+	strict := ""
+	if opts.TSStrict && opts.IsTSZodV4() {
+		objFn = "z.strictObject"
+	} else if opts.TSStrict {
+		strict = ".strict()"
+	}
+
 	if recursive {
 		// For recursive types: emit a manual type alias first, then use z.lazy().
 		g.P("export type ", m.Name, " = {")
@@ -231,13 +242,13 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 		}
 		g.P("};")
 		// Note: z.lazy in Zod 3.x caches the schema after the first call, so no manual caching wrapper is needed here.
-		g.P("export const ", m.Name, "Schema: z.ZodType<", m.Name, "> = /* @__PURE__ */ z.lazy(() => z.object({")
+		g.P("export const ", m.Name, "Schema: z.ZodType<", m.Name, "> = /* @__PURE__ */ z.lazy(() => ", objFn, "({")
 	} else {
 		if opts.TSExplicitTypes {
 			writeTSExplicitInterface(g, m, opts)
-			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ z.object({")
+			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ ", objFn, "({")
 		} else {
-			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ z.object({")
+			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ ", objFn, "({")
 		}
 	}
 
@@ -276,16 +287,11 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 		}
 	}
 
-	strict := ""
-	if opts.TSStrict {
-		strict = ".strict()"
-	}
-
 	if recursive {
 		if len(exclusiveOneofs) > 0 {
 			// Chain .superRefine() inside the z.lazy() thunk.
 			g.P("})" + strict + ".superRefine((data, ctx) => {")
-			emitOneofExclusivity(g, m.Name, exclusiveOneofs)
+			emitOneofExclusivity(g, m.Name, exclusiveOneofs, opts)
 			g.P("}));")
 		} else {
 			g.P("})" + strict + ");")
@@ -293,7 +299,7 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 	} else if len(exclusiveOneofs) > 0 {
 		// Chain .superRefine() to enforce mutual exclusion of oneof variants.
 		g.P("})" + strict + ".superRefine((data, ctx) => {")
-		emitOneofExclusivity(g, m.Name, exclusiveOneofs)
+		emitOneofExclusivity(g, m.Name, exclusiveOneofs, opts)
 		g.P("});")
 	} else {
 		g.P("})" + strict + ";")
@@ -307,7 +313,7 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 	generateTsFieldMask(g, m)
 }
 
-func emitOneofExclusivity(g *protogen.GeneratedFile, mName string, exclusiveOneofs []*DomainOneof) {
+func emitOneofExclusivity(g *protogen.GeneratedFile, mName string, exclusiveOneofs []*DomainOneof, opts *Options) {
 	for _, o := range exclusiveOneofs {
 		localVar := toCamelCase(o.FieldName)
 		keysVar := fmt.Sprintf("_%s_%sKeys", mName, localVar)
@@ -317,7 +323,11 @@ func emitOneofExclusivity(g *protogen.GeneratedFile, mName string, exclusiveOneo
 		g.P("  }")
 		g.P(fmt.Sprintf("  if (%sCount > 1) {", localVar))
 		g.P("    ctx.addIssue({")
-		g.P("      code: z.ZodIssueCode.custom,")
+		if opts.IsTSZodV4() {
+			g.P(`      code: "custom",`)
+		} else {
+			g.P("      code: z.ZodIssueCode.custom,")
+		}
 		g.P(fmt.Sprintf(`      message: "at most one of " + %s.join(", ") + " may be set",`,
 			keysVar))
 		g.P(fmt.Sprintf("      path: [%s.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || %s[0]],", keysVar, keysVar))
@@ -476,10 +486,16 @@ func tsOneofVariantZodType(v *OneofVariant, opts *Options) string {
 			return "z.null()"
 		}
 		if opts.TSEnumStyle == "native" {
+			if opts.IsTSZodV4() {
+				return fmt.Sprintf("z.enum(%s)", v.TypeName)
+			}
 			return fmt.Sprintf("z.nativeEnum(%s)", v.TypeName)
 		}
 		return fmt.Sprintf("%sSchema", v.TypeName)
 	case FieldKindTimestamp:
+		if opts.IsTSZodV4() {
+			return "z.iso.datetime({ offset: true })"
+		}
 		return "z.string().datetime({ offset: true })"
 	case FieldKindDuration:
 		return `z.string().regex(new RegExp("^-?[0-9]+(\\.[0-9]+)?s$"), { message: "must be a valid Duration" })`
@@ -494,6 +510,9 @@ func tsOneofVariantZodType(v *OneofVariant, opts *Options) string {
 	case FieldKindEmpty:
 		return "z.record(z.string(), z.never())"
 	case FieldKindAny:
+		if opts.IsTSZodV4() {
+			return `z.looseObject({ "@type": z.string() })`
+		}
 		return `z.object({ "@type": z.string() }).passthrough()`
 	default:
 		if v.Kind.IsWrapper() {

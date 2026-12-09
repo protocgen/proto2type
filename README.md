@@ -265,7 +265,8 @@ export const UserSchema = z.object({
 | `ts_explicit_types` | `true` | Emit explicit `interface` types alongside Zod schemas |
 | `ts_strict` | `false` | Append `.strict()` to reject unknown fields per ProtoJSON spec |
 | `ts_zod_import` | `zod` | Zod import path (e.g. `zod/v4` or `@scope/zod`) |
-| `ts_preset` | _(none)_ | Apply a preset: `zod-strict` (strict+validate+explicit) or `types-only` |
+| `ts_zod_version` | `v3` | Target Zod API version: `v3` (default) or `v4` (idiomatic Zod 4.x, no deprecated v3 APIs) |
+| `ts_preset` | _(none)_ | Apply a preset: `zod-strict` (strict+validate+explicit), `zod-v4-strict` (Zod v4 + strict+validate+explicit), or `types-only` |
 
 #### Choose Your TS Mode
 
@@ -420,10 +421,11 @@ See [CONFIG.md](CONFIG.md) for the full reference, including proto-level annotat
 | `ts_enum_style` | `enum` | Enum representation: `enum` (z.enum) or `native` (z.nativeEnum) |
 | `ts_explicit_types` | `true` | Emit explicit `export interface` alongside `z.infer` |
 | `ts_zod_import` | `zod` | Zod import path |
+| `ts_zod_version` | `v3` | Zod version target (`v3`, `v4`) |
 | `ts_types_only` | `false` | Emit plain TypeScript interfaces without Zod schemas |
 | `ts_strict` | `false` | Append `.strict()` to reject unknown fields |
 | `ts_output_suffix` | `.type` | Output file suffix |
-| `ts_preset` | _(none)_ | Preset configuration: `zod-strict`, `types-only` |
+| `ts_preset` | _(none)_ | Preset configuration: `zod-strict`, `zod-v4-strict`, `types-only` |
 
 ### Python Options
 
