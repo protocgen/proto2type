@@ -31,16 +31,18 @@ func TestTSGoldenUpdate(t *testing.T) {
 	fds := buildFileDescriptorSet(t)
 
 	testCases := []struct {
-		name string
-		opts *Options
-		out  string
+		name  string
+		proto string
+		opts  *Options
+		out   string
 	}{
-		{"default", &Options{Lang: "ts", Domain: true}, "../testdata/golden/ts/gen/user.type.ts"},
-		{"bigint", &Options{Lang: "ts", Domain: true, TSInt64Style: "bigint"}, "../testdata/golden/ts/gen/user_bigint.type.ts"},
-		{"validate", &Options{Lang: "ts", Domain: true, Validate: "true"}, "../testdata/golden/ts/gen/user_validate.type.ts"},
-		{"types_only", &Options{Lang: "ts", Domain: true, TSTypesOnly: true}, "../testdata/golden/ts/gen/user_types_only.type.ts"},
-		{"strict", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, TSZodImport: "zod"}, "../testdata/golden/ts/gen/user_strict.type.ts"},
-		{"zod_v4", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, Validate: "true", TSZodImport: "zod", TSZodVersion: "v4"}, "../testdata/golden/ts/gen/user_zod_v4.type.ts"},
+		{"default", "user.proto", &Options{Lang: "ts", Domain: true}, "../testdata/golden/ts/gen/user.type.ts"},
+		{"bigint", "user.proto", &Options{Lang: "ts", Domain: true, TSInt64Style: "bigint"}, "../testdata/golden/ts/gen/user_bigint.type.ts"},
+		{"validate", "user.proto", &Options{Lang: "ts", Domain: true, Validate: "true"}, "../testdata/golden/ts/gen/user_validate.type.ts"},
+		{"types_only", "user.proto", &Options{Lang: "ts", Domain: true, TSTypesOnly: true}, "../testdata/golden/ts/gen/user_types_only.type.ts"},
+		{"strict", "user.proto", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, TSZodImport: "zod"}, "../testdata/golden/ts/gen/user_strict.type.ts"},
+		{"zod_v4", "user.proto", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, Validate: "true", TSZodImport: "zod", TSZodVersion: "v4"}, "../testdata/golden/ts/gen/user_zod_v4.type.ts"},
+		{"complex_zod_v4", "complex.proto", &Options{Lang: "typescript", Domain: true, TSExplicitTypes: true, TSStrict: true, Validate: "true", TSEnumStyle: "native", TSZodImport: "zod", TSZodVersion: "v4"}, "../testdata/golden/ts/gen/complex_zod_v4.type.ts"},
 	}
 
 	if err := os.MkdirAll("../testdata/golden/ts/gen", 0755); err != nil {
@@ -49,7 +51,7 @@ func TestTSGoldenUpdate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			gen := newPlugin(t, fds, []string{"user.proto"})
+			gen := newPlugin(t, fds, []string{tc.proto})
 			for _, f := range gen.Files {
 				if !f.Generate {
 					continue
@@ -245,6 +247,59 @@ func TestTSGoldenZodV4(t *testing.T) {
 	} {
 		if strings.Contains(content, deprecated) {
 			t.Errorf("zod_v4 golden output must not contain deprecated/removed v3 API %q", deprecated)
+		}
+	}
+}
+
+func TestTSGoldenComplexZodV4(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+	gen := newPlugin(t, fds, []string{"complex.proto"})
+	opts := &Options{
+		Lang:            "typescript",
+		Domain:          true,
+		TSExplicitTypes: true,
+		TSStrict:        true,
+		Validate:        "true",
+		TSEnumStyle:     "native",
+		TSZodImport:     "zod",
+		TSZodVersion:    "v4",
+	}
+	for _, f := range gen.Files {
+		if f.Generate {
+			if err := generateTypeScript(gen, f, opts); err != nil {
+				t.Fatalf("generateTypeScript: %v", err)
+			}
+		}
+	}
+	content := extractTSOutput(t, gen)
+	golden, err := os.ReadFile("../testdata/golden/ts/gen/complex_zod_v4.type.ts")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	assertGoldenMatch(t, content, string(golden))
+
+	for _, want := range []string{
+		"z.enum(Priority)",
+		"z.enum(SettingsTheme)",
+		`z.looseObject({ "@type": z.string() })`,
+		"z.strictObject(",
+		"z.lazy(() => z.strictObject(",
+		`code: "custom"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("complex_zod_v4 golden output should contain %q", want)
+		}
+	}
+	for _, deprecated := range []string{
+		"z.nativeEnum(",
+		".passthrough()",
+		".strict()",
+		"z.ZodIssueCode.",
+		"z.string().datetime(",
+		"z.string().ip(",
+	} {
+		if strings.Contains(content, deprecated) {
+			t.Errorf("complex_zod_v4 golden output must not contain deprecated/removed v3 API %q", deprecated)
 		}
 	}
 }

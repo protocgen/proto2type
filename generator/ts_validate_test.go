@@ -549,3 +549,51 @@ func TestTsZodConstraints_StringField_V4(t *testing.T) {
 		}
 	}
 }
+
+func TestTsOneofVariantZodConstraints_V4(t *testing.T) {
+	v := &OneofVariant{
+		Kind:       FieldKindScalar,
+		ScalarKind: protoreflect.StringKind,
+		ValidateConstraints: &ValidateConstraints{
+			Email: true,
+			URI:   true,
+			UUID:  true,
+			IP:    true,
+		},
+	}
+	opts := &Options{TSZodVersion: "v4"}
+	got := tsOneofVariantZodConstraints(v, opts)
+	expected := `.refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" }).refine(v => v === "" || z.url({ protocol: /^https?$/i }).safeParse(v).success, { message: "must be a valid http(s) URL" }).refine(v => v === "" || z.uuid().safeParse(v).success, { message: "must be a valid uuid" }).refine(v => v === "" || z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success, { message: "must be a valid ip" })`
+	if got != expected {
+		t.Errorf("got %q, want %q", got, expected)
+	}
+	for _, deprecated := range []string{"z.string().email()", "z.string().url()", "z.string().uuid()", "z.string().ip()"} {
+		if strings.Contains(got, deprecated) {
+			t.Errorf("Zod v4 oneof output must not contain %q, got %s", deprecated, got)
+		}
+	}
+}
+
+func TestTsFieldZodExpr_WrapperString_V4(t *testing.T) {
+	f := &DomainField{
+		Kind: FieldKindWrapperString,
+		ValidateConstraints: &ValidateConstraints{
+			Email: true,
+			IP:    true,
+		},
+	}
+	opts := &Options{
+		Validate:     "true",
+		TSZodVersion: "v4",
+	}
+	got := tsFieldZodExpr(f, opts)
+	if !strings.Contains(got, "z.email()") {
+		t.Errorf("expected z.email() in wrapper field, got %q", got)
+	}
+	if !strings.Contains(got, "z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success") {
+		t.Errorf("expected z.ipv4()/z.ipv6() in wrapper field, got %q", got)
+	}
+	if !strings.HasSuffix(got, ".nullish()") {
+		t.Errorf("expected wrapper field to end with .nullish(), got %q", got)
+	}
+}
