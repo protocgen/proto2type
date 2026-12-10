@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { UserSchema, CategorySchema } from '../gen/user.type.js';
 import { UserSchema as UserValidateSchema } from '../gen/user_validate.type.js';
@@ -293,6 +294,22 @@ assert('zod v4 jitless mode validates generated schemas in a fresh CSP-restricte
     stdio: 'pipe',
   });
   return true;
+});
+
+// Pure IIFE tree-shaking annotations preserved in tsc JS output
+assert('tsc output preserves /* @__PURE__ */ (() => ...)() IIFE wrappers for tree-shaking', () => {
+  const userJs = readFileSync(new URL('../gen/user_zod_v4.type.js', import.meta.url), 'utf8');
+  const complexJs = readFileSync(new URL('../gen/complex_zod_v4.type.js', import.meta.url), 'utf8');
+  return (
+    userJs.includes('const _safeKey = /* @__PURE__ */ (() => z.string().refine(') &&
+    userJs.includes('export const UserStatusSchema = /* @__PURE__ */ (() => z.enum(') &&
+    userJs.includes('export const AddressSchema = /* @__PURE__ */ (() => z.strictObject({') &&
+    !userJs.includes('const _safeKey = z.') &&
+    !userJs.includes('= /* @__PURE__ */ z.strictObject(') &&
+    complexJs.includes('export const SettingsSchema = /* @__PURE__ */ (() => z.strictObject({') &&
+    complexJs.includes('export const WktPayloadSchema = /* @__PURE__ */ (() => z.strictObject({') &&
+    !complexJs.includes('= /* @__PURE__ */ z.strictObject(')
+  );
 });
 
 console.log(`\n1..${total}`);

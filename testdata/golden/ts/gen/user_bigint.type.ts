@@ -7,21 +7,21 @@
 // This generated code uses JavaScript's RegExp (backtracking). Review patterns for ReDoS.
 import { z } from "zod";
 
-const _safeKey = z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' });
+const _safeKey = /* @__PURE__ */ (() => z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' }))();
 
 /** UserStatus represents the user's account status. */
 export type UserStatus = "USER_STATUS_UNSPECIFIED" | "USER_STATUS_ACTIVE" | "USER_STATUS_SUSPENDED" | "USER_STATUS_DELETED" | (string & {});
 // Note: Numeric enum values should be converted to strings before passing to this schema.
-export const UserStatusSchema = /* @__PURE__ */ z.enum(["USER_STATUS_UNSPECIFIED", "USER_STATUS_ACTIVE", "USER_STATUS_SUSPENDED", "USER_STATUS_DELETED"]).or(z.string());
+export const UserStatusSchema = /* @__PURE__ */ (() => z.enum(["USER_STATUS_UNSPECIFIED", "USER_STATUS_ACTIVE", "USER_STATUS_SUSPENDED", "USER_STATUS_DELETED"]).or(z.string()))();
 
 /** Address is a nested message. */
-export const AddressSchema = /* @__PURE__ */ z.object({
+export const AddressSchema = /* @__PURE__ */ (() => z.object({
   street: z.string().default(""),
   city: z.string().default(""),
   state: z.string().default(""),
   zip: z.string().default(""),
   country: z.string().default(""),
-});
+}))();
 export type Address = z.infer<typeof AddressSchema>;
 
 export function applyFieldMaskAddress(dst: Address, src: Address, paths: string[]): void {
@@ -47,10 +47,10 @@ export function applyFieldMaskAddress(dst: Address, src: Address, paths: string[
 }
 
 /** Tag is a label with a key-value pair. */
-export const TagSchema = /* @__PURE__ */ z.object({
+export const TagSchema = /* @__PURE__ */ (() => z.object({
   key: z.string().default(""),
   value: z.string().default(""),
-});
+}))();
 export type Tag = z.infer<typeof TagSchema>;
 
 export function applyFieldMaskTag(dst: Tag, src: Tag, paths: string[]): void {
@@ -68,7 +68,7 @@ export function applyFieldMaskTag(dst: Tag, src: Tag, paths: string[]): void {
 
 /** User represents a user account. */
 const _User_contactMethodKeys = ["contactEmail", "contactPhone"] as const;
-export const UserSchema = /* @__PURE__ */ z.object({
+export const UserSchema = /* @__PURE__ */ (() => z.object({
   id: z.string().default(""),
   email: z.string().default(""),
   displayName: z.string().default(""),
@@ -126,7 +126,7 @@ export const UserSchema = /* @__PURE__ */ z.object({
       path: [_User_contactMethodKeys.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || _User_contactMethodKeys[0]],
     });
   }
-});
+}))();
 export type User = z.infer<typeof UserSchema>;
 
 export function applyFieldMaskUser(dst: User, src: User, paths: string[]): void {

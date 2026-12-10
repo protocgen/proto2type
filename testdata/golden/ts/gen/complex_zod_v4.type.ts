@@ -3,7 +3,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-empty-interface */
 import { z } from "zod";
 
-const _safeKey = z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' });
+const _safeKey = /* @__PURE__ */ (() => z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' }))();
 
 /** Non-contiguous enum values. */
 export const Priority = {
@@ -29,10 +29,10 @@ export interface Settings {
   theme: SettingsTheme;
   locale: string;
 }
-export const SettingsSchema = /* @__PURE__ */ z.strictObject({
+export const SettingsSchema = /* @__PURE__ */ (() => z.strictObject({
   theme: SettingsThemeSchema.default("THEME_UNSPECIFIED"),
   locale: z.string().default(""),
-});
+}))();
 
 export function applyFieldMaskSettings(dst: Settings, src: Settings, paths: string[]): void {
   for (const path of paths) {
@@ -51,10 +51,10 @@ export interface OrganizationDepartmentTeam {
   name: string;
   members: string[];
 }
-export const OrganizationDepartmentTeamSchema = /* @__PURE__ */ z.strictObject({
+export const OrganizationDepartmentTeamSchema = /* @__PURE__ */ (() => z.strictObject({
   name: z.string().default(""),
   members: z.array(z.string()).default(() => []),
-});
+}))();
 
 export function applyFieldMaskOrganizationDepartmentTeam(dst: OrganizationDepartmentTeam, src: OrganizationDepartmentTeam, paths: string[]): void {
   for (const path of paths) {
@@ -73,10 +73,10 @@ export interface OrganizationDepartment {
   name: string;
   teams: OrganizationDepartmentTeam[];
 }
-export const OrganizationDepartmentSchema = /* @__PURE__ */ z.strictObject({
+export const OrganizationDepartmentSchema = /* @__PURE__ */ (() => z.strictObject({
   name: z.string().default(""),
   teams: z.array(OrganizationDepartmentTeamSchema).default(() => []),
-});
+}))();
 
 export function applyFieldMaskOrganizationDepartment(dst: OrganizationDepartment, src: OrganizationDepartment, paths: string[]): void {
   for (const path of paths) {
@@ -96,10 +96,10 @@ export interface Organization {
   name: string;
   departments: OrganizationDepartment[];
 }
-export const OrganizationSchema = /* @__PURE__ */ z.strictObject({
+export const OrganizationSchema = /* @__PURE__ */ (() => z.strictObject({
   name: z.string().default(""),
   departments: z.array(OrganizationDepartmentSchema).default(() => []),
-});
+}))();
 
 export function applyFieldMaskOrganization(dst: Organization, src: Organization, paths: string[]): void {
   for (const path of paths) {
@@ -128,7 +128,7 @@ export interface Notification {
   plainText?: string | null;
   html?: string | null;
 }
-export const NotificationSchema = /* @__PURE__ */ z.strictObject({
+export const NotificationSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   priority: PrioritySchema.default("PRIORITY_UNSPECIFIED"),
   email: z.string().nullish(),
@@ -159,7 +159,7 @@ export const NotificationSchema = /* @__PURE__ */ z.strictObject({
       path: [_Notification_contentKeys.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || _Notification_contentKeys[0]],
     });
   }
-});
+}))();
 
 export function applyFieldMaskNotification(dst: Notification, src: Notification, paths: string[]): void {
   for (const path of paths) {
@@ -201,7 +201,7 @@ export interface Document {
   viewCount?: string | null;
   placeholders: Record<string, never>[];
 }
-export const DocumentSchema = /* @__PURE__ */ z.strictObject({
+export const DocumentSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   settingsMap: z.record(_safeKey, SettingsSchema).default(() => ({})),
   codeNames: z.record(_safeKey, z.string()).default(() => ({})),
@@ -211,7 +211,7 @@ export const DocumentSchema = /* @__PURE__ */ z.strictObject({
   archived: z.boolean().nullish(),
   viewCount: z.union([z.string().max(100).regex(/^-?\d+$/), z.number().refine(Number.isSafeInteger, { message: "integer out of safe range" })]).pipe(z.coerce.string()).nullish(),
   placeholders: z.array(z.record(z.string(), z.never())).default(() => []),
-});
+}))();
 
 export function applyFieldMaskDocument(dst: Document, src: Document, paths: string[]): void {
   for (const path of paths) {
@@ -281,11 +281,11 @@ export interface AuditLog {
   action: string;
   userId: string;
 }
-export const AuditLogSchema = /* @__PURE__ */ z.strictObject({
+export const AuditLogSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   action: z.string().default(""),
   userId: z.string().default(""),
-});
+}))();
 
 export function applyFieldMaskAuditLog(dst: AuditLog, src: AuditLog, paths: string[]): void {
   for (const path of paths) {
@@ -312,7 +312,7 @@ export interface Event {
   settingsUpdate?: Settings | null;
   priorityChange?: Priority | null;
 }
-export const EventSchema = /* @__PURE__ */ z.strictObject({
+export const EventSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   textMessage: z.string().nullish(),
   settingsUpdate: SettingsSchema.nullish(),
@@ -329,7 +329,7 @@ export const EventSchema = /* @__PURE__ */ z.strictObject({
       path: [_Event_payloadKeys.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || _Event_payloadKeys[0]],
     });
   }
-});
+}))();
 
 export function applyFieldMaskEvent(dst: Event, src: Event, paths: string[]): void {
   for (const path of paths) {
@@ -366,7 +366,7 @@ export interface WktPayload {
   mask?: string | null;
   raw?: string | null;
 }
-export const WktPayloadSchema = /* @__PURE__ */ z.strictObject({
+export const WktPayloadSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   structData: z.record(_safeKey, z.unknown()).nullish(),
   anyValue: z.unknown().nullish(),
@@ -385,7 +385,7 @@ export const WktPayloadSchema = /* @__PURE__ */ z.strictObject({
       path: [_WktPayload_contentKeys.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || _WktPayload_contentKeys[0]],
     });
   }
-});
+}))();
 
 export function applyFieldMaskWktPayload(dst: WktPayload, src: WktPayload, paths: string[]): void {
   for (const path of paths) {
