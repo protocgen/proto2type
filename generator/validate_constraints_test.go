@@ -373,3 +373,54 @@ func TestDomainField_IsImmutable(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractRepeatedItemsAndCELRules(t *testing.T) {
+	rules := &validate.FieldRules{
+		Cel: []*validate.Rule{
+			{Id: protoStringPtr("field.rule"), Message: protoStringPtr("field CEL rule")},
+		},
+		Type: &validate.FieldRules_Repeated{
+			Repeated: &validate.RepeatedRules{
+				MinItems: protoUint64Ptr(1),
+				Items: &validate.FieldRules{
+					Type: &validate.FieldRules_String_{
+						String_: &validate.StringRules{
+							MinLen:  protoUint64Ptr(2),
+							MaxLen:  protoUint64Ptr(32),
+							Pattern: protoStringPtr("^[a-z]+$"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	vc := extractFieldRules(rules)
+	if vc == nil {
+		t.Fatal("expected non-nil ValidateConstraints")
+	}
+	if len(vc.CELMessages) != 1 || vc.CELMessages[0] != "field CEL rule" {
+		t.Errorf("CELMessages = %v, want [field CEL rule]", vc.CELMessages)
+	}
+	if vc.Items == nil {
+		t.Fatal("expected non-nil repeated Items constraints")
+	}
+	if vc.Items.MinLength == nil || *vc.Items.MinLength != 2 {
+		t.Errorf("Items.MinLength = %v, want 2", vc.Items.MinLength)
+	}
+	if vc.Items.MaxLength == nil || *vc.Items.MaxLength != 32 {
+		t.Errorf("Items.MaxLength = %v, want 32", vc.Items.MaxLength)
+	}
+	if vc.Items.Pattern != "^[a-z]+$" {
+		t.Errorf("Items.Pattern = %q, want ^[a-z]+$", vc.Items.Pattern)
+	}
+	if !(&ValidateConstraints{Items: vc.Items}).HasConstraints() {
+		t.Error("HasConstraints() should be true when only Items has constraints")
+	}
+	if !(&ValidateConstraints{CELMessages: vc.CELMessages}).HasConstraints() {
+		t.Error("HasConstraints() should be true when only CELMessages is set")
+	}
+}
+
+func protoStringPtr(s string) *string { return &s }
+func protoUint64Ptr(v uint64) *uint64 { return &v }

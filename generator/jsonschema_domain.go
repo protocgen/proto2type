@@ -14,17 +14,22 @@ import (
 )
 
 type resolvedJSONSchemaConfig struct {
-	preset            string
-	isOpenAIStrict    bool
-	isGemini          bool
-	emitSchemaURI     bool
-	hasAdditionalProp bool
-	additionalPropVal bool
-	fieldNames        string
-	int64Style        string
-	enumStyle         string
-	emitValidation    bool
-	excludeOutputOnly bool
+	preset               string
+	isOpenAIStrict       bool
+	isGemini             bool
+	isLLMTool            bool
+	emitSchemaURI        bool
+	hasAdditionalProp    bool
+	additionalPropVal    bool
+	fieldNames           string
+	int64Style           string
+	enumStyle            string
+	emitValidation       bool
+	excludeOutputOnly    bool
+	inferRequired        bool
+	omitUnspecifiedEnums bool
+	inlineRefs           bool
+	excludeTypes         map[string]bool
 }
 
 type jsContext struct {
@@ -34,6 +39,8 @@ type jsContext struct {
 	defKeyByFullName map[string]string
 	fullNameByDefKey map[string]string
 	rootFullName     string
+	inlineAncestors  map[string]bool
+	inlineDepth      int
 }
 
 func newJSContext(
@@ -135,8 +142,12 @@ func newJSContext(
 	}
 
 	rootFullName := ""
+	inlineAncestors := make(map[string]bool)
 	if rootMsg != nil {
 		rootFullName = rootMsg.FullName
+		if cfg.inlineRefs {
+			inlineAncestors[rootFullName] = true
+		}
 	}
 
 	return &jsContext{
@@ -146,6 +157,7 @@ func newJSContext(
 		defKeyByFullName: defKeyByFull,
 		fullNameByDefKey: fullNameByDefKey,
 		rootFullName:     rootFullName,
+		inlineAncestors:  inlineAncestors,
 	}
 }
 
@@ -180,6 +192,7 @@ func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
 	}
 	isOpenAIStrict := preset == "openai-strict"
 	isGemini := preset == "gemini"
+	isLLMTool := preset == "llm-tool"
 
 	hasAdditionalProp := false
 	additionalPropVal := false
@@ -191,7 +204,7 @@ func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
 		hasAdditionalProp = true
 		additionalPropVal = false
 	default:
-		if isOpenAIStrict || isGemini {
+		if isOpenAIStrict || isGemini || isLLMTool {
 			hasAdditionalProp = true
 			additionalPropVal = false
 		}
@@ -203,25 +216,53 @@ func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
 	}
 	int64Style := opts.JSONSchemaInt64
 	if int64Style == "" {
-		int64Style = "integer"
+		if isLLMTool {
+			int64Style = "string"
+		} else {
+			int64Style = "integer"
+		}
 	}
 	enumStyle := opts.JSONSchemaEnumStyle
 	if enumStyle == "" {
-		enumStyle = "short"
+		if isLLMTool {
+			enumStyle = "proto"
+		} else {
+			enumStyle = "short"
+		}
+	}
+
+	inferRequired := opts.JSONSchemaInferRequired == "true" || (opts.JSONSchemaInferRequired == "" && isLLMTool)
+	omitUnspecifiedEnums := opts.JSONSchemaOmitUnspecifiedEnums == "true" ||
+		(opts.JSONSchemaOmitUnspecifiedEnums == "" && (isLLMTool || enumStyle == "short"))
+	inlineRefs := opts.JSONSchemaInlineRefs == "true" || (opts.JSONSchemaInlineRefs == "" && isLLMTool)
+
+	var excludeTypes map[string]bool
+	if opts.JSONSchemaExcludeTypes != "" {
+		excludeTypes = make(map[string]bool)
+		for _, part := range strings.Split(opts.JSONSchemaExcludeTypes, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				excludeTypes[trimmed] = true
+			}
+		}
 	}
 
 	return resolvedJSONSchemaConfig{
-		preset:            preset,
-		isOpenAIStrict:    isOpenAIStrict,
-		isGemini:          isGemini,
-		emitSchemaURI:     preset == "draft2020-12",
-		hasAdditionalProp: hasAdditionalProp,
-		additionalPropVal: additionalPropVal,
-		fieldNames:        fieldNames,
-		int64Style:        int64Style,
-		enumStyle:         enumStyle,
-		emitValidation:    opts.Validate != "false",
-		excludeOutputOnly: opts.JSONSchemaExcludeOutputOnly,
+		preset:               preset,
+		isOpenAIStrict:       isOpenAIStrict,
+		isGemini:             isGemini,
+		isLLMTool:            isLLMTool,
+		emitSchemaURI:        preset == "draft2020-12",
+		hasAdditionalProp:    hasAdditionalProp,
+		additionalPropVal:    additionalPropVal,
+		fieldNames:           fieldNames,
+		int64Style:           int64Style,
+		enumStyle:            enumStyle,
+		emitValidation:       opts.Validate != "false",
+		excludeOutputOnly:    opts.JSONSchemaExcludeOutputOnly || isLLMTool,
+		inferRequired:        inferRequired,
+		omitUnspecifiedEnums: omitUnspecifiedEnums,
+		inlineRefs:           inlineRefs,
+		excludeTypes:         excludeTypes,
 	}
 }
 
@@ -446,17 +487,19 @@ func buildRootMessageSchema(
 		doc["$schema"] = "https://json-schema.org/draft/2020-12/schema"
 	}
 	doc["title"] = rootMsg.Name
-	if rootMsg.Comment != "" {
+	if _, hasDesc := doc["description"]; !hasDesc && rootMsg.Comment != "" {
 		doc["description"] = rootMsg.Comment
 	}
 
-	defs := make(map[string]any)
-	processed := map[string]bool{}
-	if err := resolveTransitiveDefs(sourcePath, doc, defs, processed, ctx); err != nil {
-		return nil, err
-	}
-	if len(defs) > 0 {
-		doc["$defs"] = defs
+	if !cfg.inlineRefs {
+		defs := make(map[string]any)
+		processed := map[string]bool{}
+		if err := resolveTransitiveDefs(sourcePath, doc, defs, processed, ctx); err != nil {
+			return nil, err
+		}
+		if len(defs) > 0 {
+			doc["$defs"] = defs
+		}
 	}
 	return doc, nil
 }

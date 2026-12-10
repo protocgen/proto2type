@@ -8,15 +8,19 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+const maxJSONSchemaInlineDepth = 12
+
 func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any, error) {
 	obj := map[string]any{
 		"type": "object",
 	}
-	if m.Comment != "" {
-		obj["description"] = m.Comment
-	}
 	if ctx.cfg.hasAdditionalProp {
 		obj["additionalProperties"] = ctx.cfg.additionalPropVal
+	}
+
+	inferredReq, err := inferRequiredFields(m, ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	properties := make(map[string]any, len(m.Fields))
@@ -24,6 +28,7 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 	var required []string
 	var propertyOrdering []string
 	var oneofNotRules []any
+	var oneofHints []string
 
 	for _, f := range m.Fields {
 		if f.Computed != nil {
@@ -34,6 +39,9 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 			var activeVariants []string
 			for _, v := range oo.Variants {
 				if ctx.cfg.excludeOutputOnly && isOneofVariantOutputOnly(v) {
+					continue
+				}
+				if v.Kind == FieldKindMessage && ctx.cfg.excludeTypes[variantMessageFullName(v)] {
 					continue
 				}
 				propName := resolveJSONSchemaFieldName(v.ProtoName, toCamelCase(v.ProtoName), v.NameOverride, ctx.cfg.fieldNames)
@@ -49,9 +57,12 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 					Kind:                v.Kind,
 					ScalarKind:          v.ScalarKind,
 					MessageTypeName:     v.TypeName,
+					MessageFullName:     v.MessageFullName,
 					EnumTypeName:        v.TypeName,
 					EnumFullName:        enumFull,
 					ValidateConstraints: v.ValidateConstraints,
+					Comment:             v.Comment,
+					ProtoField:          v.ProtoField,
 				}
 				propSchema, err := buildSingularSchema(m.Name+"."+v.ProtoName, varField.Kind, varField.ScalarKind, variantMessageFullName(v), enumFull, ctx)
 				if err != nil {
@@ -60,6 +71,7 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 				if err := applyJSONSchemaConstraints(propSchema, varField, v.ValidateConstraints, ctx); err != nil {
 					return nil, err
 				}
+				attachFieldMetadata(propSchema, varField, ctx)
 				if ctx.cfg.isOpenAIStrict {
 					propSchema = makeNullableSchema(propSchema)
 					required = append(required, propName)
@@ -69,22 +81,33 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 				activeVariants = append(activeVariants, propName)
 			}
 			if len(activeVariants) >= 2 {
-				if ctx.cfg.preset != "draft2020-12" {
-					return nil, fmt.Errorf("proto2type: message %s has oneof %q with multiple variants, which cannot enforce mutual exclusion under jsonschema_preset=%s", m.Name, oo.FieldName, ctx.cfg.preset)
-				}
-				for i := 0; i < len(activeVariants); i++ {
-					for j := i + 1; j < len(activeVariants); j++ {
-						oneofNotRules = append(oneofNotRules, map[string]any{
-							"not": map[string]any{
-								"required": []string{activeVariants[i], activeVariants[j]},
-							},
-						})
+				switch ctx.cfg.preset {
+				case "draft2020-12":
+					for i := 0; i < len(activeVariants); i++ {
+						for j := i + 1; j < len(activeVariants); j++ {
+							oneofNotRules = append(oneofNotRules, map[string]any{
+								"not": map[string]any{
+									"required": []string{activeVariants[i], activeVariants[j]},
+								},
+							})
+						}
 					}
+				case "llm-tool":
+					if oo.Required {
+						oneofHints = append(oneofHints, fmt.Sprintf("Set exactly one of: %s.", strings.Join(activeVariants, ", ")))
+					} else {
+						oneofHints = append(oneofHints, fmt.Sprintf("Set at most one of: %s.", strings.Join(activeVariants, ", ")))
+					}
+				default:
+					return nil, fmt.Errorf("proto2type: message %s has oneof %q with multiple variants, which cannot enforce mutual exclusion under jsonschema_preset=%s", m.Name, oo.FieldName, ctx.cfg.preset)
 				}
 			}
 			continue
 		}
 		if ctx.cfg.excludeOutputOnly && f.IsOutputOnly() {
+			continue
+		}
+		if f.Kind == FieldKindMessage && !f.IsMap && ctx.cfg.excludeTypes[fieldMessageFullName(f)] {
 			continue
 		}
 
@@ -95,15 +118,17 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 		claimedProps[propName] = f.Name
 
 		isExplicitReq := f.IsRequired() || (f.ValidateConstraints != nil && f.ValidateConstraints.Required)
+		isInferredReq := inferredReq[f.Name] && (f.ValidateConstraints == nil || !f.ValidateConstraints.IgnoreEmpty)
+		isReq := isExplicitReq || isInferredReq
 
 		propSchema, err := buildFieldSchema(m.Name, f, ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		if isExplicitReq && !f.Repeated && f.Kind.IsWrapper() {
+		if isReq && !f.Repeated && f.Kind.IsWrapper() {
 			stripNullFromSchema(propSchema)
-		} else if ctx.cfg.isOpenAIStrict && !isExplicitReq && (f.Optional || !f.Repeated) {
+		} else if ctx.cfg.isOpenAIStrict && !isReq && (f.Optional || !f.Repeated) {
 			propSchema = makeNullableSchema(propSchema)
 		}
 
@@ -112,9 +137,23 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 		properties[propName] = propSchema
 		propertyOrdering = append(propertyOrdering, propName)
 
-		if ctx.cfg.isOpenAIStrict || isExplicitReq {
+		if ctx.cfg.isOpenAIStrict || isReq {
 			required = append(required, propName)
 		}
+	}
+
+	var descParts []string
+	if m.Comment != "" {
+		descParts = append(descParts, m.Comment)
+	}
+	if len(m.ValidateCELMessages) > 0 {
+		if unique := uniqueNonEmptyStrings(m.ValidateCELMessages); len(unique) > 0 {
+			descParts = append(descParts, "Constraints: "+strings.Join(unique, "; "))
+		}
+	}
+	descParts = append(descParts, oneofHints...)
+	if len(descParts) > 0 {
+		obj["description"] = strings.Join(descParts, "\n")
 	}
 
 	obj["properties"] = properties
@@ -231,8 +270,20 @@ func attachFieldMetadata(propSchema map[string]any, f *DomainField, ctx *jsConte
 			return
 		}
 	}
+	var descParts []string
 	if f.Comment != "" {
-		propSchema["description"] = f.Comment
+		descParts = append(descParts, f.Comment)
+	}
+	if f.ValidateConstraints != nil && len(f.ValidateConstraints.CELMessages) > 0 {
+		if unique := uniqueNonEmptyStrings(f.ValidateConstraints.CELMessages); len(unique) > 0 {
+			descParts = append(descParts, "Constraints: "+strings.Join(unique, "; "))
+		}
+	}
+	if hint := formatInt64BoundsHint(f, f.ValidateConstraints, ctx); hint != "" {
+		descParts = append(descParts, hint)
+	}
+	if len(descParts) > 0 {
+		appendSchemaDescription(propSchema, strings.Join(descParts, " "))
 	}
 	if ctx.cfg.preset == "draft2020-12" {
 		if f.IsOutputOnly() {
@@ -242,6 +293,38 @@ func attachFieldMetadata(propSchema map[string]any, f *DomainField, ctx *jsConte
 			propSchema["deprecated"] = true
 		}
 	}
+}
+
+func appendSchemaDescription(schema map[string]any, extra string) {
+	extra = strings.TrimSpace(extra)
+	if schema == nil || extra == "" {
+		return
+	}
+	if existing, ok := schema["description"].(string); ok && strings.TrimSpace(existing) != "" {
+		if strings.Contains(existing, extra) {
+			return
+		}
+		schema["description"] = strings.TrimSpace(existing) + " " + extra
+		return
+	}
+	schema["description"] = extra
+}
+
+func uniqueNonEmptyStrings(vals []string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(vals))
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		t := strings.TrimSpace(v)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out
 }
 
 func buildFieldSchema(msgName string, f *DomainField, ctx *jsContext) (map[string]any, error) {
@@ -305,10 +388,17 @@ func buildSingularSchema(
 ) (map[string]any, error) {
 	switch kind {
 	case FieldKindScalar:
-		return buildScalarSchema(scalarKind, ctx.cfg.int64Style), nil
+		return buildScalarSchema(scalarKind, ctx.cfg), nil
 	case FieldKindEnum:
 		if enumFullName == "google.protobuf.NullValue" {
 			return map[string]any{"type": "null"}, nil
+		}
+		if ctx.cfg.inlineRefs {
+			de := ctx.lookupEnumByFullName(enumFullName)
+			if de == nil {
+				return nil, fmt.Errorf("proto2type: unresolved JSON Schema enum %q for field %s", enumFullName, fieldLabel)
+			}
+			return buildEnumSchema(de, ctx.cfg), nil
 		}
 		return buildRefSchema(fieldLabel, enumFullName, ctx)
 	case FieldKindMessage:
@@ -317,6 +407,12 @@ func buildSingularSchema(
 				return nil, fmt.Errorf("proto2type: field %s uses an untyped message object, which is not supported under jsonschema_preset=openai-strict", fieldLabel)
 			}
 			return map[string]any{"type": "object"}, nil
+		}
+		if messageFullName == "google.type.Date" && (ctx.cfg.isLLMTool || (ctx.cfg.inlineRefs && ctx.msgsByFullName[messageFullName] == nil)) {
+			return buildGoogleTypeDateSchema(ctx), nil
+		}
+		if ctx.cfg.inlineRefs {
+			return buildInlinedMessageSchema(fieldLabel, messageFullName, ctx)
 		}
 		return buildRefSchema(fieldLabel, messageFullName, ctx)
 	case FieldKindTimestamp:
@@ -327,8 +423,19 @@ func buildSingularSchema(
 		return map[string]any{"type": []string{"boolean", "null"}}, nil
 	case FieldKindWrapperInt32, FieldKindWrapperUInt32:
 		return map[string]any{"type": []string{"integer", "null"}}, nil
-	case FieldKindWrapperInt64, FieldKindWrapperUInt64:
+	case FieldKindWrapperInt64:
 		if ctx.cfg.int64Style == "string" {
+			if ctx.cfg.isLLMTool {
+				return map[string]any{"type": []string{"string", "null"}, "pattern": `^-?[0-9]+$`}, nil
+			}
+			return map[string]any{"type": []string{"string", "null"}}, nil
+		}
+		return map[string]any{"type": []string{"integer", "null"}}, nil
+	case FieldKindWrapperUInt64:
+		if ctx.cfg.int64Style == "string" {
+			if ctx.cfg.isLLMTool {
+				return map[string]any{"type": []string{"string", "null"}, "pattern": `^[0-9]+$`}, nil
+			}
 			return map[string]any{"type": []string{"string", "null"}}, nil
 		}
 		return map[string]any{"type": []string{"integer", "null"}}, nil
@@ -367,16 +474,26 @@ func buildSingularSchema(
 	}
 }
 
-func buildScalarSchema(kind protoreflect.Kind, int64Style string) map[string]any {
+func buildScalarSchema(kind protoreflect.Kind, cfg resolvedJSONSchemaConfig) map[string]any {
 	switch kind {
 	case protoreflect.BoolKind:
 		return map[string]any{"type": "boolean"}
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
 		protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
 		return map[string]any{"type": "integer"}
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
-		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		if int64Style == "string" {
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		if cfg.int64Style == "string" {
+			if cfg.isLLMTool {
+				return map[string]any{"type": "string", "pattern": `^-?[0-9]+$`}
+			}
+			return map[string]any{"type": "string"}
+		}
+		return map[string]any{"type": "integer"}
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		if cfg.int64Style == "string" {
+			if cfg.isLLMTool {
+				return map[string]any{"type": "string", "pattern": `^[0-9]+$`}
+			}
 			return map[string]any{"type": "string"}
 		}
 		return map[string]any{"type": "integer"}
@@ -389,6 +506,74 @@ func buildScalarSchema(kind protoreflect.Kind, int64Style string) map[string]any
 	default:
 		return map[string]any{}
 	}
+}
+
+func buildGoogleTypeDateSchema(ctx *jsContext) map[string]any {
+	obj := map[string]any{
+		"type":        "object",
+		"description": "Calendar date with year, month, and day.",
+		"properties": map[string]any{
+			"year": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     9999,
+				"description": "Year of the date (1 to 9999, or 0 for no year).",
+			},
+			"month": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     12,
+				"description": "Month of the year (1 to 12, or 0 for year-only).",
+			},
+			"day": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     31,
+				"description": "Day of the month (1 to 31, or 0 if not specified).",
+			},
+		},
+	}
+	if ctx.cfg.hasAdditionalProp {
+		obj["additionalProperties"] = ctx.cfg.additionalPropVal
+	}
+	if ctx.cfg.isOpenAIStrict {
+		obj["required"] = []string{"year", "month", "day"}
+	}
+	return obj
+}
+
+func buildInlinedMessageSchema(fieldLabel, fullName string, ctx *jsContext) (map[string]any, error) {
+	if fullName == "" {
+		return nil, fmt.Errorf("proto2type: field %s has empty type reference", fieldLabel)
+	}
+	if ctx.inlineAncestors[fullName] || ctx.inlineDepth >= maxJSONSchemaInlineDepth {
+		obj := map[string]any{
+			"type":        "object",
+			"description": fmt.Sprintf("Recursive reference to %s.", shortProtoTypeName(fullName)),
+		}
+		if ctx.cfg.hasAdditionalProp {
+			obj["additionalProperties"] = ctx.cfg.additionalPropVal
+		}
+		return obj, nil
+	}
+	dm := ctx.msgsByFullName[fullName]
+	if dm == nil {
+		return nil, fmt.Errorf("proto2type: unresolved JSON Schema reference %q for field %s", fullName, fieldLabel)
+	}
+	ctx.inlineAncestors[fullName] = true
+	ctx.inlineDepth++
+	defer func() {
+		ctx.inlineDepth--
+		delete(ctx.inlineAncestors, fullName)
+	}()
+	return buildMessageObjectSchema(dm, ctx)
+}
+
+func shortProtoTypeName(fullName string) string {
+	if idx := strings.LastIndex(fullName, "."); idx >= 0 && idx+1 < len(fullName) {
+		return fullName[idx+1:]
+	}
+	return fullName
 }
 
 func buildRefSchema(fieldLabel, fullName string, ctx *jsContext) (map[string]any, error) {
@@ -501,12 +686,15 @@ func buildEnumSchema(e *DomainEnum, cfg resolvedJSONSchemaConfig) map[string]any
 		s["type"] = "integer"
 		vals := make([]int32, 0, len(e.Values))
 		for _, v := range e.Values {
+			if cfg.omitUnspecifiedEnums && isUnspecifiedEnumValue(v) && len(e.Values) > 1 {
+				continue
+			}
 			vals = append(vals, v.Number)
 		}
 		s["enum"] = vals
 	} else {
 		s["type"] = "string"
-		vals := enumStringValues(e, cfg.enumStyle)
+		vals := enumStringValues(e, cfg)
 		s["enum"] = vals
 	}
 	if e.Comment != "" {
@@ -515,15 +703,18 @@ func buildEnumSchema(e *DomainEnum, cfg resolvedJSONSchemaConfig) map[string]any
 	return s
 }
 
-func enumStringValues(e *DomainEnum, enumStyle string) []string {
+func isUnspecifiedEnumValue(v *DomainEnumValue) bool {
+	return v != nil && v.IsDefault && (strings.HasSuffix(v.ProtoName, "_UNSPECIFIED") || v.ProtoName == "UNSPECIFIED")
+}
+
+func enumStringValues(e *DomainEnum, cfg resolvedJSONSchemaConfig) []string {
 	vals := make([]string, 0, len(e.Values))
 	for _, v := range e.Values {
-		if enumStyle == "proto" {
-			vals = append(vals, v.ProtoName)
+		if cfg.omitUnspecifiedEnums && isUnspecifiedEnumValue(v) && len(e.Values) > 1 {
 			continue
 		}
-		isUnspecified := v.IsDefault && (strings.HasSuffix(v.ProtoName, "_UNSPECIFIED") || v.ProtoName == "UNSPECIFIED")
-		if isUnspecified && len(e.Values) > 1 {
+		if cfg.enumStyle == "proto" {
+			vals = append(vals, v.ProtoName)
 			continue
 		}
 		vals = append(vals, toSnakeCase(v.Name))
