@@ -8,7 +8,10 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-const maxJSONSchemaInlineDepth = 12
+const (
+	maxJSONSchemaInlineDepth      = 12
+	maxJSONSchemaInlineExpansions = 256
+)
 
 func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any, error) {
 	obj := map[string]any{
@@ -101,6 +104,8 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 				default:
 					return nil, fmt.Errorf("proto2type: message %s has oneof %q with multiple variants, which cannot enforce mutual exclusion under jsonschema_preset=%s", m.Name, oo.FieldName, ctx.cfg.preset)
 				}
+			} else if len(activeVariants) == 1 && oo.Required && ctx.cfg.isLLMTool {
+				required = append(required, activeVariants[0])
 			}
 			continue
 		}
@@ -108,6 +113,9 @@ func buildMessageObjectSchema(m *DomainMessage, ctx *jsContext) (map[string]any,
 			continue
 		}
 		if f.Kind == FieldKindMessage && !f.IsMap && ctx.cfg.excludeTypes[fieldMessageFullName(f)] {
+			continue
+		}
+		if f.IsMap && f.MapValue != nil && f.MapValue.Kind == FieldKindMessage && ctx.cfg.excludeTypes[mapValueMessageFullName(f)] {
 			continue
 		}
 
@@ -547,19 +555,22 @@ func buildInlinedMessageSchema(fieldLabel, fullName string, ctx *jsContext) (map
 		return nil, fmt.Errorf("proto2type: field %s has empty type reference", fieldLabel)
 	}
 	if ctx.inlineAncestors[fullName] || ctx.inlineDepth >= maxJSONSchemaInlineDepth {
-		obj := map[string]any{
+		return map[string]any{
 			"type":        "object",
 			"description": fmt.Sprintf("Recursive reference to %s.", shortProtoTypeName(fullName)),
-		}
-		if ctx.cfg.hasAdditionalProp {
-			obj["additionalProperties"] = ctx.cfg.additionalPropVal
-		}
-		return obj, nil
+		}, nil
+	}
+	if ctx.inlineExpansions >= maxJSONSchemaInlineExpansions {
+		return map[string]any{
+			"type":        "object",
+			"description": fmt.Sprintf("Omitted due to inline expansion limit: %s.", shortProtoTypeName(fullName)),
+		}, nil
 	}
 	dm := ctx.msgsByFullName[fullName]
 	if dm == nil {
 		return nil, fmt.Errorf("proto2type: unresolved JSON Schema reference %q for field %s", fullName, fieldLabel)
 	}
+	ctx.inlineExpansions++
 	ctx.inlineAncestors[fullName] = true
 	ctx.inlineDepth++
 	defer func() {

@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LLM Tool JSON Schema preset (`jsonschema_preset=llm-tool`) and Go tool-schema emitter (`jsonschema_go_embed=true`)**:
   - Extracted `repeated.items` (`ValidateConstraints.Items`), `(buf.validate.field).cel` / `(buf.validate.message).cel` rule messages, and `(buf.validate.oneof).required` + oneof variant comments into the IR.
   - Added `jsonschema_preset=llm-tool` (`snake_case`, `enum_style=proto` without `*_UNSPECIFIED`, `infer_required=true`, `inline_refs=true`, `additional_properties=false`, `exclude_output_only=true`, `int64=string`, honest `google.type.Date` object, no `$schema`), plus individual flags `jsonschema_infer_required`, `jsonschema_omit_unspecified_enums`, `jsonschema_inline_refs`, `jsonschema_exclude_types`, and `jsonschema_go_embed`.
-  - Added zero-value `required` inference via `protovalidate.Validate(dynamicpb.NewMessage(desc))` and cycle-safe recursive schema inlining without `$defs`/`$ref`.
+  - Added zero-value `required` inference via `protovalidate.Validate(dynamicpb.NewMessage(desc))` and cycle-safe recursive schema inlining (standalone and embedded message schemas omit `$defs`/`$ref`).
   - Added Go embed emitter (`*_toolschema.pb.go` + `toolschema_catalog.pb.go`) exporting deterministic `ToolSchema_<Msg>() json.RawMessage`, `LookupToolSchema(fullName string) (json.RawMessage, bool)`, and `ToolSchemas() map[string]json.RawMessage` with zero `init()` side effects.
 
 ### Fixed

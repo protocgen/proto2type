@@ -31,6 +31,32 @@ type presetFlag struct {
 	opts *generator.Options
 }
 
+// stringListFlag implements flag.Value by accumulating values with '+' separators
+// so repeated flags survive protoc's comma-based parameter splitting.
+type stringListFlag struct {
+	dst *string
+}
+
+func (s stringListFlag) String() string {
+	if s.dst == nil {
+		return ""
+	}
+	return *s.dst
+}
+
+func (s stringListFlag) Set(val string) error {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil
+	}
+	if *s.dst == "" {
+		*s.dst = val
+	} else {
+		*s.dst += "+" + val
+	}
+	return nil
+}
+
 // String returns the current TypeScript preset value.
 func (p presetFlag) String() string { return p.opts.TSPreset }
 
@@ -103,7 +129,7 @@ func main() {
 	flags.StringVar(&opts.JSONSchemaOmitUnspecifiedEnums, "jsonschema_omit_unspecified_enums", "", "JSON Schema: omit *_UNSPECIFIED enum values ('', 'true', 'false')")
 	flags.StringVar(&opts.JSONSchemaInlineRefs, "jsonschema_inline_refs", "", "JSON Schema: inline enums and non-cyclic messages instead of $defs/$ref ('', 'true', 'false')")
 	flags.BoolVar(&opts.JSONSchemaGoEmbed, "jsonschema_go_embed", false, "JSON Schema: emit Go *_toolschema.pb.go and toolschema_catalog.pb.go instead of .schema.json")
-	flags.StringVar(&opts.JSONSchemaExcludeTypes, "jsonschema_exclude_types", "", "JSON Schema: comma-separated proto message full names to exclude from emitted schemas")
+	flags.Var(stringListFlag{dst: &opts.JSONSchemaExcludeTypes}, "jsonschema_exclude_types", "JSON Schema: '+'-separated (or repeated) proto message full names to exclude from emitted schemas")
 	flags.BoolVar(&opts.Debug, "debug", false, "emit IR debug information to stderr")
 
 	protogen.Options{

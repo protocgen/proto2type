@@ -24,20 +24,10 @@ type toolSchemaPackageCatalog struct {
 	goImportPath  protogen.GoImportPath
 	goPackageName protogen.GoPackageName
 	entries       []toolSchemaCatalogEntry
+	seenGoNames   map[string]string
 }
 
 func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opts *Options) error {
-	if !opts.Domain {
-		return nil
-	}
-	if err := validateJSONSchemaOptions(opts); err != nil {
-		return err
-	}
-
-	cfg := resolveJSONSchemaConfig(opts)
-	catalogs := make(map[string]*toolSchemaPackageCatalog)
-	var catalogKeys []string
-
 	for _, file := range files {
 		if file == nil {
 			continue
@@ -47,6 +37,24 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 		}
 		if file.Desc.Syntax() == protoreflect.Proto2 {
 			return fmt.Errorf("proto2type: %s uses proto2 syntax, only proto3 (and editions) are supported", file.Desc.Path())
+		}
+	}
+
+	if !opts.Domain {
+		return nil
+	}
+	if err := validateJSONSchemaOptions(opts); err != nil {
+		return err
+	}
+
+	cfg := resolveJSONSchemaConfig(opts)
+	catalogs := make(map[string]*toolSchemaPackageCatalog)
+	catalogOwnerByPath := make(map[string]protogen.GoImportPath)
+	var catalogKeys []string
+
+	for _, file := range files {
+		if file == nil || (len(file.Messages) == 0 && len(file.Enums) == 0) {
+			continue
 		}
 
 		ir, err := BuildDomainFile(file, opts)
@@ -60,7 +68,14 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 		}
 
 		localMsgs, localEnums := indexDomainFile(ir)
-		if len(localMsgs) == 0 {
+		emittedMsgs := make([]*DomainMessage, 0, len(localMsgs))
+		for _, m := range localMsgs {
+			if m.Skip || cfg.excludeTypes[m.FullName] {
+				continue
+			}
+			emittedMsgs = append(emittedMsgs, m)
+		}
+		if len(emittedMsgs) == 0 {
 			continue
 		}
 		extMsgs, extEnums := indexImportedFiles(gen, file, opts)
@@ -79,6 +94,19 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 		}
 
 		pkgDir := path.Dir(strings.ReplaceAll(filename, "\\", "/"))
+		catalogPath := "toolschema_catalog.pb.go"
+		if pkgDir != "" && pkgDir != "." {
+			catalogPath = path.Join(pkgDir, "toolschema_catalog.pb.go")
+		}
+		validatedCatalogPath, err := validateOutputFile(catalogPath)
+		if err != nil {
+			return err
+		}
+		if prevImport, exists := catalogOwnerByPath[validatedCatalogPath]; exists && prevImport != goImportPath {
+			return fmt.Errorf("proto2type: output directory %q maps multiple Go packages (%q and %q) to %s", pkgDir, prevImport, goImportPath, validatedCatalogPath)
+		}
+		catalogOwnerByPath[validatedCatalogPath] = goImportPath
+
 		catKey := string(goImportPath) + "\x00" + pkgDir
 		cat, exists := catalogs[catKey]
 		if !exists {
@@ -86,6 +114,7 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 				pkgDir:        pkgDir,
 				goImportPath:  goImportPath,
 				goPackageName: goPackageName,
+				seenGoNames:   make(map[string]string),
 			}
 			catalogs[catKey] = cat
 			catalogKeys = append(catalogKeys, catKey)
@@ -100,10 +129,7 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 		g.P(`import "encoding/json"`)
 		g.P()
 
-		for _, m := range localMsgs {
-			if m.Skip {
-				continue
-			}
+		for _, m := range emittedMsgs {
 			doc, err := buildRootMessageSchema(ir.SourcePath, m, localMsgs, localEnums, extMsgs, extEnums, cfg)
 			if err != nil {
 				return err
@@ -116,6 +142,10 @@ func generateJSONSchemaGoEmbed(gen *protogen.Plugin, files []*protogen.File, opt
 			if goName == "" {
 				goName = m.Name
 			}
+			if prevFull, dup := cat.seenGoNames[goName]; dup {
+				return fmt.Errorf("proto2type: duplicate Go toolschema accessor ToolSchema_%s for %q and %q in package %s", goName, prevFull, m.FullName, goImportPath)
+			}
+			cat.seenGoNames[goName] = m.FullName
 
 			constName := "toolSchema_" + goName
 			funcName := "ToolSchema_" + goName

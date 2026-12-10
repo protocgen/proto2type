@@ -76,3 +76,21 @@ func TestPresetFlag(t *testing.T) {
 		}
 	})
 }
+
+func TestStringListFlag(t *testing.T) {
+	opts := &generator.Options{}
+	f := stringListFlag{dst: &opts.JSONSchemaExcludeTypes}
+	if err := f.Set("azra.common.v1.AuditContext"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := f.Set("  azra.common.v1.DebugInfo "); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := f.Set(""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "azra.common.v1.AuditContext+azra.common.v1.DebugInfo"
+	if got := f.String(); got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+}

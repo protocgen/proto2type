@@ -495,16 +495,103 @@ func TestJSONSchema_LLMToolPreset_AllCIP1026Cases(t *testing.T) {
 		t.Errorf("inlined range_spec.required = %v, want [label]", rangeReq)
 	}
 
-	// 12. Cyclic messages break without $ref.
+	// 12. Cyclic messages break without $ref and stay open (no additionalProperties: false).
 	tree := props["tree"].(map[string]any)
 	treeProps := tree["properties"].(map[string]any)
 	nextNode := treeProps["next"].(map[string]any)
 	if nextNode["type"] != "object" || !strings.Contains(nextNode["description"].(string), "CycleNode") {
 		t.Errorf("self-cycle node.next = %v, want recursive object fallback", nextNode)
 	}
+	if _, hasAP := nextNode["additionalProperties"]; hasAP {
+		t.Errorf("recursive fallback must stay open (omit additionalProperties): %v", nextNode)
+	}
 	mutualBack := treeProps["other"].(map[string]any)["properties"].(map[string]any)["back"].(map[string]any)
 	if mutualBack["type"] != "object" || !strings.Contains(mutualBack["description"].(string), "CycleNode") {
 		t.Errorf("mutual-cycle back = %v, want recursive object fallback", mutualBack)
+	}
+	if _, hasAP := mutualBack["additionalProperties"]; hasAP {
+		t.Errorf("mutual-cycle fallback must stay open (omit additionalProperties): %v", mutualBack)
+	}
+}
+
+func TestJSONSchema_LLMTool_EdgeReviewCases(t *testing.T) {
+	fds := buildLLMToolTestFDS(t)
+
+	// Reversed int64 bounds hint uses "or", single-variant required oneof is required,
+	// map with excluded message value type is omitted, and '+'-separated exclude_types works.
+	revInt64Opts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(revInt64Opts, validate.E_Field, &validate.FieldRules{
+		Type: &validate.FieldRules_Int64{
+			Int64: &validate.Int64Rules{
+				GreaterThan: &validate.Int64Rules_Gt{Gt: 20},
+				LessThan:    &validate.Int64Rules_Lt{Lt: 10},
+			},
+		},
+	})
+	oneofReqOpts := &descriptorpb.OneofOptions{}
+	proto.SetExtension(oneofReqOpts, validate.E_Oneof, &validate.OneofRules{Required: proto.Bool(true)})
+
+	edgeProto := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("azra/tools/v1/edge_review.proto"),
+		Package: proto.String("azra.tools.v1"),
+		Syntax:  proto.String("proto3"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("example.com/azra/tools/v1;toolsv1"),
+		},
+		Dependency: []string{
+			"buf/validate/validate.proto",
+			"azra/common/v1/audit.proto",
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("EdgeReviewRequest"),
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("choice"), Options: oneofReqOpts},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("rev_num"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), Options: revInt64Opts},
+					{Name: proto.String("sole_choice"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), OneofIndex: proto.Int32(0)},
+					{Name: proto.String("hidden_choice"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".azra.common.v1.AuditContext"), OneofIndex: proto.Int32(0)},
+					{Name: proto.String("audit_map"), Number: proto.Int32(4), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".azra.tools.v1.EdgeReviewRequest.AuditMapEntry")},
+				},
+				NestedType: []*descriptorpb.DescriptorProto{
+					{
+						Name:    proto.String("AuditMapEntry"),
+						Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+							{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".azra.common.v1.AuditContext")},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	combined := &descriptorpb.FileDescriptorSet{
+		File: append(append([]*descriptorpb.FileDescriptorProto{}, fds.File...), edgeProto),
+	}
+
+	files := runJSONSchemaPlugin(t, combined, []string{"azra/tools/v1/edge_review.proto"}, &Options{
+		JSONSchemaPreset:       "llm-tool",
+		JSONSchemaRootMessage:  "EdgeReviewRequest",
+		JSONSchemaExcludeTypes: "azra.common.v1.AuditContext+azra.tools.v1.RangeSpec",
+	})
+	doc := decodeJSONMap(t, files["azra/tools/v1/edge_review.schema.json"])
+	props := doc["properties"].(map[string]any)
+	if _, hasMap := props["audit_map"]; hasMap {
+		t.Error("map with excluded value type AuditContext must be omitted")
+	}
+	if _, hasHidden := props["hidden_choice"]; hasHidden {
+		t.Error("oneof variant with excluded type AuditContext must be omitted")
+	}
+	revDesc, _ := props["rev_num"].(map[string]any)["description"].(string)
+	if !strings.Contains(revDesc, "> 20 or < 10") {
+		t.Errorf("rev_num.description = %q, want '> 20 or < 10'", revDesc)
+	}
+	req := toStringSlice(t, doc["required"])
+	if !containsString(req, "sole_choice") {
+		t.Errorf("single visible variant of required oneof must be in required: %v", req)
 	}
 }
 
@@ -650,7 +737,19 @@ func TestJSONSchema_GoEmbed_EmitterAndCompilation(t *testing.T) {
 		}
 	}
 
-	// Compile and run the generated Go package in a temp module.
+	// Compile and run the generated Go package in a temp module, excluding azra.tools.v1.MutualB from catalog.
+	embedFiles := runJSONSchemaPlugin(t, fds, targets, &Options{
+		JSONSchemaPreset:       "llm-tool",
+		JSONSchemaGoEmbed:      true,
+		JSONSchemaExcludeTypes: "azra.common.v1.AuditContext+azra.tools.v1.MutualB",
+	})
+	if len(embedFiles) != 3 {
+		t.Fatalf("filtered embed files = %v, want 3 files", mapKeys(embedFiles))
+	}
+	if strings.Contains(embedFiles["example.com/azra/tools/v1/toolschema_catalog.pb.go"], "azra.tools.v1.MutualB") {
+		t.Error("excluded message azra.tools.v1.MutualB must not appear in toolschema_catalog.pb.go")
+	}
+
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com/azra/tools/v1\n\ngo 1.23\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -665,6 +764,7 @@ func TestJSONSchema_GoEmbed_EmitterAndCompilation(t *testing.T) {
 	unitTest := `package toolsv1
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -685,14 +785,18 @@ func TestGeneratedToolSchemas(t *testing.T) {
 		t.Fatal("ToolSchema_TriageMutationRequest returned aliased slice")
 	}
 
-	for _, fullName := range []string{
-		"azra.tools.v1.TriageMutationRequest",
-		"azra.tools.v1.LookupReportRequest",
-		"azra.tools.v1.LookupReportRequest.Filter",
-	} {
-		got, ok := LookupToolSchema(fullName)
-		if !ok || len(got) == 0 {
-			t.Fatalf("LookupToolSchema(%q) failed: ok=%v len=%d", fullName, ok, len(got))
+	checks := []struct {
+		fullName string
+		want     json.RawMessage
+	}{
+		{"azra.tools.v1.TriageMutationRequest", ToolSchema_TriageMutationRequest()},
+		{"azra.tools.v1.LookupReportRequest", ToolSchema_LookupReportRequest()},
+		{"azra.tools.v1.LookupReportRequest.Filter", ToolSchema_LookupReportRequest_Filter()},
+	}
+	for _, tc := range checks {
+		got, ok := LookupToolSchema(tc.fullName)
+		if !ok || !bytes.Equal(got, tc.want) {
+			t.Fatalf("LookupToolSchema(%q) mismatch: ok=%v got=%s want=%s", tc.fullName, ok, string(got), string(tc.want))
 		}
 	}
 	if _, ok := LookupToolSchema("azra.tools.v1.DoesNotExist"); ok {
@@ -707,8 +811,9 @@ func TestGeneratedToolSchemas(t *testing.T) {
 		t.Fatalf("write test file: %v", err)
 	}
 
-	cmd := exec.Command("go", "test", "-v", "./...")
+	cmd := exec.Command("go", "test", "-v", "-run=^TestGeneratedToolSchemas$", ".")
 	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("compiled generated package test failed: %v\n%s", err, string(out))

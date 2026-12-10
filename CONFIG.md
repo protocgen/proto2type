@@ -116,7 +116,7 @@ When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}
 | `jsonschema_omit_unspecified_enums` | _(preset)_ | Omit zero-value `*_UNSPECIFIED` enum values (`true` for `llm-tool` and `short`) |
 | `jsonschema_inline_refs` | _(preset)_ | Inline enums and non-cyclic messages directly instead of `$defs`/`$ref` (`true` for `llm-tool`) |
 | `jsonschema_go_embed` | `false` | Emit Go `*_toolschema.pb.go` (`ToolSchema_<Msg>()`) and `toolschema_catalog.pb.go` (`LookupToolSchema`) |
-| `jsonschema_exclude_types` | _(none)_ | Comma-separated proto message full names to exclude from emitted schemas |
+| `jsonschema_exclude_types` | _(none)_ | `+`-separated (or repeated) proto message full names to exclude from emitted schemas |
 
 ### `backend`
 
@@ -280,7 +280,7 @@ When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}
 | `jsonschema_omit_unspecified_enums` | _(preset)_ | Omit zero-value `*_UNSPECIFIED` enum values (`true` for `llm-tool` and `short`) |
 | `jsonschema_inline_refs` | _(preset)_ | Inline enums and non-cyclic messages directly instead of `$defs`/`$ref` (`true` for `llm-tool`) |
 | `jsonschema_go_embed` | `false` | Emit Go `*_toolschema.pb.go` (`ToolSchema_<Msg>()`) and `toolschema_catalog.pb.go` (`LookupToolSchema`) |
-| `jsonschema_exclude_types` | _(none)_ | Comma-separated proto message full names to exclude from emitted schemas |
+| `jsonschema_exclude_types` | _(none)_ | `+`-separated (or repeated) proto message full names to exclude from emitted schemas |
 | `ts_int64` | `string` | TypeScript: int64 representation (string, bigint) |
 | `ts_enum_style` | `enum` | TypeScript: enum style (enum, native) |
 | `ts_explicit_types` | `true` | TypeScript: emit explicit interface types |

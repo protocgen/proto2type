@@ -118,7 +118,7 @@ func (r *Runner) GenerateFile(gen *protogen.Plugin, file *protogen.File, opts *O
 		return generateTypeScript(gen, file, opts)
 	case "jsonschema":
 		if opts.JSONSchemaGoEmbed {
-			return generateJSONSchemaGoEmbed(gen, []*protogen.File{file}, opts)
+			return fmt.Errorf("proto2type: jsonschema_go_embed=true requires Runner.Generate so package catalogs aggregate all files")
 		}
 		return generateJSONSchema(gen, file, opts)
 	default:

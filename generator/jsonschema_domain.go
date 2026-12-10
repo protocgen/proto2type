@@ -41,6 +41,7 @@ type jsContext struct {
 	rootFullName     string
 	inlineAncestors  map[string]bool
 	inlineDepth      int
+	inlineExpansions int
 }
 
 func newJSContext(
@@ -239,7 +240,10 @@ func resolveJSONSchemaConfig(opts *Options) resolvedJSONSchemaConfig {
 	var excludeTypes map[string]bool
 	if opts.JSONSchemaExcludeTypes != "" {
 		excludeTypes = make(map[string]bool)
-		for _, part := range strings.Split(opts.JSONSchemaExcludeTypes, ",") {
+		parts := strings.FieldsFunc(opts.JSONSchemaExcludeTypes, func(r rune) bool {
+			return r == ',' || r == '+' || r == ';'
+		})
+		for _, part := range parts {
 			if trimmed := strings.TrimSpace(part); trimmed != "" {
 				excludeTypes[trimmed] = true
 			}

@@ -39,6 +39,10 @@ func inferRequiredFields(m *DomainMessage, ctx *jsContext) (map[string]bool, err
 	if err == nil {
 		return nil, nil
 	}
+	var rtErr *protovalidate.RuntimeError
+	if errors.As(err, &rtErr) {
+		return nil, nil
+	}
 	var valErr *protovalidate.ValidationError
 	if !errors.As(err, &valErr) {
 		return nil, fmt.Errorf("proto2type: protovalidate zero-value check on %s: %w", m.FullName, err)
@@ -187,6 +191,8 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 		}
 		if len(inVals) > 0 {
 			schema["enum"] = inVals
+		} else if vc.IgnoreEmpty {
+			schema["maxLength"] = uint64(0)
 		}
 	}
 	if len(vc.NotIn) > 0 && preset == "draft2020-12" {
@@ -302,17 +308,58 @@ func formatInt64BoundsHint(f *DomainField, vc *ValidateConstraints, ctx *jsConte
 	if !isJSONSchema64BitIntField(f) {
 		return ""
 	}
-	var parts []string
+	isUnsigned := f.Kind == FieldKindWrapperUInt64 ||
+		(f.Kind == FieldKindScalar && (f.ScalarKind == protoreflect.Uint64Kind || f.ScalarKind == protoreflect.Fixed64Kind))
+
+	var lowerPart, upperPart string
+	var lowerRaw, upperRaw string
+	var isStrictLower, isStrictUpper bool
 	if vc.Gt != nil {
-		parts = append(parts, "> "+*vc.Gt)
+		lowerRaw = *vc.Gt
+		lowerPart = "> " + lowerRaw
+		isStrictLower = true
 	} else if vc.Gte != nil {
-		parts = append(parts, ">= "+*vc.Gte)
+		lowerRaw = *vc.Gte
+		lowerPart = ">= " + lowerRaw
 	}
 	if vc.Lt != nil {
-		parts = append(parts, "< "+*vc.Lt)
+		upperRaw = *vc.Lt
+		upperPart = "< " + upperRaw
+		isStrictUpper = true
 	} else if vc.Lte != nil {
-		parts = append(parts, "<= "+*vc.Lte)
+		upperRaw = *vc.Lte
+		upperPart = "<= " + upperRaw
 	}
+
+	var parts []string
+	if lowerPart != "" && upperPart != "" {
+		isReversed := false
+		if isUnsigned {
+			lv, lerr := strconv.ParseUint(lowerRaw, 10, 64)
+			uv, uerr := strconv.ParseUint(upperRaw, 10, 64)
+			if lerr == nil && uerr == nil {
+				c := cmp.Compare(lv, uv)
+				isReversed = c > 0 || (c == 0 && (isStrictLower || isStrictUpper))
+			}
+		} else {
+			lv, lerr := strconv.ParseInt(lowerRaw, 10, 64)
+			uv, uerr := strconv.ParseInt(upperRaw, 10, 64)
+			if lerr == nil && uerr == nil {
+				c := cmp.Compare(lv, uv)
+				isReversed = c > 0 || (c == 0 && (isStrictLower || isStrictUpper))
+			}
+		}
+		if isReversed {
+			parts = append(parts, lowerPart+" or "+upperPart)
+		} else {
+			parts = append(parts, lowerPart+" and "+upperPart)
+		}
+	} else if lowerPart != "" {
+		parts = append(parts, lowerPart)
+	} else if upperPart != "" {
+		parts = append(parts, upperPart)
+	}
+
 	if vc.Const != nil {
 		parts = append(parts, "== "+*vc.Const)
 	}
