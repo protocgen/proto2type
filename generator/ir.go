@@ -156,8 +156,12 @@ type DomainMethod struct {
 	Comment string
 	// InputType is the domain type name for the request (e.g. "GetUserRequest").
 	InputType string
+	// InputSourcePath is the proto file path of the request message when cross-file.
+	InputSourcePath string
 	// OutputType is the domain type name for the response (e.g. "GetUserResponse").
 	OutputType string
+	// OutputSourcePath is the proto file path of the response message when cross-file.
+	OutputSourcePath string
 	// ClientStreaming is true for client-streaming RPCs.
 	ClientStreaming bool
 	// ServerStreaming is true for server-streaming RPCs.
@@ -221,6 +225,8 @@ type DomainField struct {
 	// MessageTypeName is the PascalCase IR type name for message-typed fields.
 	// Empty for scalars and WKTs.
 	MessageTypeName string
+	// MessageFullName is the fully qualified proto message name (e.g. "google.type.Date").
+	MessageFullName string
 	// MessageSourcePath is the proto file path of the referenced message type.
 	// Empty when the message is in the same file.
 	MessageSourcePath string
@@ -239,6 +245,8 @@ type DomainField struct {
 	// EnumDefaultName is the proto name of the first (zero-value) enum value.
 	// Used by backends with explicit defaults (Kotlin, Python) when EnumAsString is true.
 	EnumDefaultName string
+	// EnumValueNames maps proto enum numbers to their proto value names.
+	EnumValueNames map[int32]string
 
 	// Optional is true for proto3 `optional` scalar fields.
 	Optional bool
@@ -337,6 +345,7 @@ type MapTypeInfo struct {
 	Kind            FieldKind
 	ScalarKind      protoreflect.Kind
 	MessageTypeName string
+	MessageFullName string
 	EnumTypeName    string
 	EnumFullName    string // Fully qualified proto enum name, for WKT detection (e.g. "google.protobuf.NullValue").
 	SourcePath      string // ADD THIS: proto file path for cross-file import resolution
@@ -398,12 +407,16 @@ type OneofVariant struct {
 	ScalarKind protoreflect.Kind
 	// TypeName is the resolved type name for message/enum variants.
 	TypeName string
+	// MessageFullName is the fully qualified proto message name for message variants.
+	MessageFullName string
 	// SourcePath is the proto file path of the referenced type. Empty when same file.
 	SourcePath string
 	// EnumAsString is true when the enum should be serialised as its string name.
 	EnumAsString bool
 	// EnumFullName is the fully qualified proto enum name, for WKT detection (e.g. "google.protobuf.NullValue").
 	EnumFullName string
+	// EnumValueNames maps proto enum numbers to their proto value names.
+	EnumValueNames map[int32]string
 	// NeedsBox is true when a message-typed variant requires heap allocation
 	// because the type is part of a recursive cycle.
 	NeedsBox bool

@@ -42,7 +42,11 @@ func writeTSEnum(g *protogen.GeneratedFile, e *DomainEnum, opts *Options) {
 			g.P(fmt.Sprintf("  %s: %q,", tsSafeKey(v.Name), v.ProtoName))
 		}
 		g.P("} as const;")
-		g.P("export const ", e.Name, "Schema = /* @__PURE__ */ z.nativeEnum(", e.Name, ");")
+		if opts.IsTSZodV4() {
+			g.P("export const ", e.Name, "Schema = /* @__PURE__ */ z.enum(", e.Name, ");")
+		} else {
+			g.P("export const ", e.Name, "Schema = /* @__PURE__ */ z.nativeEnum(", e.Name, ");")
+		}
 		g.P("export type ", e.Name, " = z.infer<typeof ", e.Name, "Schema>;")
 	} else {
 		// Default: z.enum with explicit type to avoid z.infer collapse on .or(z.string()).

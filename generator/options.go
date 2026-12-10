@@ -150,6 +150,10 @@ type Options struct {
 	// TSZodImport controls the zod import path (default "zod").
 	TSZodImport string
 
+	// TSZodVersion controls the target Zod API version in TypeScript:
+	// "v3" (default, Zod 3.x compatible) or "v4" (idiomatic Zod 4.x, no deprecated v3 APIs).
+	TSZodVersion string
+
 	// TSTypesOnly emits plain TypeScript interfaces and type aliases without
 	// Zod schemas or runtime dependencies. Incompatible with validate.
 	TSTypesOnly bool
@@ -216,6 +220,11 @@ func (o *Options) ValidateEnabled() bool {
 // ValidateNative returns true if the native (zero-dependency) validation strategy is selected.
 func (o *Options) ValidateNative() bool {
 	return o.Validate == "native"
+}
+
+// IsTSZodV4 returns true when TypeScript codegen targets Zod v4.
+func (o *Options) IsTSZodV4() bool {
+	return o.TSZodVersion == "v4"
 }
 
 // PostgresModeTargets describes the resolved output targets for postgres_mode.

@@ -292,6 +292,7 @@ func buildDomainField(field *protogen.Field, opts *Options) (*DomainField, error
 
 	if kind == FieldKindMessage {
 		df.MessageTypeName = irMessageNameFromDesc(field.Desc.Message())
+		df.MessageFullName = string(field.Desc.Message().FullName())
 		// Track cross-file references for import generation.
 		if field.Desc.Message().ParentFile() != field.Desc.ParentFile() {
 			df.MessageSourcePath = string(field.Desc.Message().ParentFile().Path())
@@ -300,6 +301,7 @@ func buildDomainField(field *protogen.Field, opts *Options) (*DomainField, error
 	if kind == FieldKindEnum {
 		df.EnumTypeName = irEnumNameFromDesc(field.Desc.Enum())
 		df.EnumFullName = string(field.Desc.Enum().FullName())
+		df.EnumValueNames = buildEnumValueNames(field.Desc.Enum())
 		if field.Desc.Enum().ParentFile() != field.Desc.ParentFile() {
 			df.EnumSourcePath = string(field.Desc.Enum().ParentFile().Path())
 		}
@@ -428,6 +430,7 @@ func classifyMapValue(field *protogen.Field, opts *Options) *MapTypeInfo {
 		default:
 			mi.Kind = FieldKindMessage
 			mi.MessageTypeName = irMessageNameFromDesc(valDesc.Message())
+			mi.MessageFullName = fullName
 			if valDesc.Message().ParentFile() != field.Desc.ParentFile() {
 				mi.SourcePath = string(valDesc.Message().ParentFile().Path())
 			}
@@ -513,6 +516,7 @@ func buildDomainOneof(msg *protogen.Message, oneof *protogen.Oneof, msgIRName st
 		switch kind {
 		case FieldKindMessage:
 			variant.TypeName = irMessageNameFromDesc(field.Desc.Message())
+			variant.MessageFullName = string(field.Desc.Message().FullName())
 			variant.ProtoMessageGoIdent = field.Message.GoIdent
 			if field.Desc.Message().ParentFile() != field.Desc.ParentFile() {
 				variant.SourcePath = string(field.Desc.Message().ParentFile().Path())
@@ -520,6 +524,7 @@ func buildDomainOneof(msg *protogen.Message, oneof *protogen.Oneof, msgIRName st
 		case FieldKindEnum:
 			variant.ProtoEnumGoIdent = field.Enum.GoIdent
 			variant.EnumFullName = string(field.Desc.Enum().FullName())
+			variant.EnumValueNames = buildEnumValueNames(field.Desc.Enum())
 			if isEnumAsString(field, opts) {
 				variant.EnumAsString = true
 			} else {
@@ -900,8 +905,27 @@ func buildDomainService(svc *protogen.Service) *DomainService {
 			ClientStreaming: method.Desc.IsStreamingClient(),
 			ServerStreaming: method.Desc.IsStreamingServer(),
 		}
+		if method.Input.Desc.ParentFile() != svc.Desc.ParentFile() {
+			dm.InputSourcePath = string(method.Input.Desc.ParentFile().Path())
+		}
+		if method.Output.Desc.ParentFile() != svc.Desc.ParentFile() {
+			dm.OutputSourcePath = string(method.Output.Desc.ParentFile().Path())
+		}
 		ds.Methods = append(ds.Methods, dm)
 	}
 
 	return ds
+}
+
+// buildEnumValueNames maps proto enum numeric values to their proto names.
+func buildEnumValueNames(enumDesc protoreflect.EnumDescriptor) map[int32]string {
+	if enumDesc == nil || enumDesc.Values().Len() == 0 {
+		return nil
+	}
+	names := make(map[int32]string, enumDesc.Values().Len())
+	for i := 0; i < enumDesc.Values().Len(); i++ {
+		ev := enumDesc.Values().Get(i)
+		names[int32(ev.Number())] = string(ev.Name())
+	}
+	return names
 }

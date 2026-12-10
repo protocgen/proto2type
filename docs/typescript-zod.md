@@ -30,8 +30,33 @@ Then run `buf generate`.
 | `ts_explicit_types` | `true` | Emit explicit `interface` types alongside Zod schemas (improves IDE performance for large types). |
 | `ts_strict` | `false` | Append `.strict()` to reject unknown fields per ProtoJSON spec. |
 | `ts_zod_import` | `zod` | Zod import path (e.g. `zod/v4` or `@scope/zod`). |
-| `ts_preset` | _none_ | Apply a preset configuration (e.g. `zod-strict` or `types-only`). |
+| `ts_zod_version` | `v3` | Target Zod API version: `v3` (Zod 3.x compatible) or `v4` (idiomatic Zod 4.x with zero deprecated v3 APIs). |
+| `ts_preset` | _none_ | Apply a preset configuration (`zod-strict`, `zod-v4-strict`, or `types-only`). |
 | `ts_output_suffix` | `.type` | Output file suffix before `.ts` (e.g. `.schema` → `user.schema.ts`). |
+
+## Zod v4 Support & Strict CSP (`jitless`)
+
+Set `ts_zod_version=v4` (or use `ts_preset=zod-v4-strict`) when targeting Zod v4:
+
+```yaml
+version: v2
+plugins:
+  - local: protoc-gen-proto2type
+    out: gen/ts
+    opt:
+      - lang=typescript
+      - ts_preset=zod-v4-strict
+```
+
+In `v4` mode, `proto2type` emits `z.email()`, `z.url({ protocol: /^https?$/i })`, `z.uuid()`, `z.ipv4()` / `z.ipv6()`, `z.iso.datetime({ offset: true })`, `z.strictObject(...)`, `z.looseObject(...)`, `z.enum(...)`, and `code: "custom"` — avoiding removed or deprecated Zod v3 methods.
+
+For browser apps running under a strict Content Security Policy (no `unsafe-eval`), initialize Zod in jitless mode once at app startup before validating with generated schemas:
+
+```typescript
+import { z } from "zod";
+
+z.config({ jitless: true });
+```
 
 ## Generated Code Walkthrough
 

@@ -1,6 +1,17 @@
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { UserSchema, CategorySchema } from '../gen/user.type.js';
 import { UserSchema as UserValidateSchema } from '../gen/user_validate.type.js';
 import { UserSchema as UserBigIntSchema } from '../gen/user_bigint.type.js';
+import { UserSchema as UserZodV4Schema, CategorySchema as CategoryZodV4Schema } from '../gen/user_zod_v4.type.js';
+import {
+  DocumentSchema,
+  EventSchema,
+  NotificationSchema,
+  Priority,
+  PrioritySchema,
+  TreeNodeSchema,
+} from '../gen/complex_zod_v4.type.js';
 // Note: Requires zod ^3.23.0 for .base64() support
 
 // Helper to count pass/fail
@@ -152,6 +163,136 @@ assert('recursive type parse', () => {
     ]
   });
   return result.success;
+});
+
+// Zod v4 strict schema: valid parse, validation constraints, strictness, oneof, ISO timestamp, and recursive Category
+assert('zod v4 valid user parses', () => {
+  const result = UserZodV4Schema.safeParse({
+    id: 'user-1',
+    displayName: 'Test User',
+    email: 'test@example.com',
+    roles: ['admin'],
+    status: 'USER_STATUS_ACTIVE',
+    createdAt: '2026-12-09T10:00:00Z',
+  });
+  if (!result.success) console.error(result.error);
+  return result.success;
+});
+
+assert('zod v4 rejects invalid email, age, and empty roles', () => {
+  const badEmail = UserZodV4Schema.safeParse({ displayName: 'Test', email: 'not-an-email', roles: ['user'] });
+  const badAge = UserZodV4Schema.safeParse({ displayName: 'Test', email: 'test@example.com', roles: ['user'], age: 151 });
+  const badRoles = UserZodV4Schema.safeParse({ displayName: 'Test', email: 'test@example.com', roles: [] });
+  return !badEmail.success && !badAge.success && !badRoles.success;
+});
+
+assert('zod v4 strictObject rejects unknown fields', () => {
+  const result = UserZodV4Schema.safeParse({
+    displayName: 'Test',
+    email: 'test@example.com',
+    roles: ['user'],
+    unknownKey: 1,
+  });
+  return !result.success;
+});
+
+assert('zod v4 oneof mutual exclusion emits custom issue code', () => {
+  const result = UserZodV4Schema.safeParse({
+    displayName: 'Test',
+    email: 'test@example.com',
+    roles: ['user'],
+    contactEmail: 'a@a.com',
+    contactPhone: '1234567890',
+  });
+  return !result.success && result.error.issues.some((i) => i.code === 'custom');
+});
+
+assert('zod v4 recursive Category parse and strict rejection', () => {
+  const ok = CategoryZodV4Schema.safeParse({
+    name: 'root',
+    children: [{ name: 'child', children: [] }],
+  });
+  const bad = CategoryZodV4Schema.safeParse({
+    name: 'root',
+    extraField: true,
+    children: [],
+  });
+  return ok.success && !bad.success;
+});
+
+assert('zod v4 native enum via z.enum accepts valid and rejects unknown', () => {
+  const ok = PrioritySchema.safeParse(Priority.PRIORITY_HIGH);
+  const bad = PrioritySchema.safeParse('UNKNOWN_PRIORITY');
+  return ok.success && ok.data === 'PRIORITY_HIGH' && !bad.success;
+});
+
+assert('zod v4 google.protobuf.Any via z.looseObject preserves extra keys and rejects missing @type', () => {
+  const ok = DocumentSchema.safeParse({
+    id: 'doc-1',
+    extension: { '@type': 'type.googleapis.com/example.Ext', extra: 123 },
+  });
+  const missingType = DocumentSchema.safeParse({
+    id: 'doc-1',
+    extension: { extra: 123 },
+  });
+  const extraTopLevel = DocumentSchema.safeParse({
+    id: 'doc-1',
+    unknownField: true,
+  });
+  return (
+    ok.success &&
+    ok.data.extension?.['extra'] === 123 &&
+    !missingType.success &&
+    !extraTopLevel.success
+  );
+});
+
+assert('zod v4 Event oneof enum variant and mutual exclusion', () => {
+  const ok = EventSchema.safeParse({ id: 'e1', priorityChange: Priority.PRIORITY_LOW });
+  const badEnum = EventSchema.safeParse({ id: 'e1', priorityChange: 'NOT_A_PRIORITY' });
+  const conflict = EventSchema.safeParse({
+    id: 'e1',
+    textMessage: 'hello',
+    priorityChange: Priority.PRIORITY_LOW,
+  });
+  return (
+    ok.success &&
+    !badEnum.success &&
+    !conflict.success &&
+    conflict.error.issues.some((i) => i.code === 'custom')
+  );
+});
+
+assert('zod v4 Notification multiple oneofs mutual exclusion', () => {
+  const badChannel = NotificationSchema.safeParse({ id: 'n1', email: 'a@b.com', sms: '555' });
+  const badContent = NotificationSchema.safeParse({ id: 'n1', plainText: 'hi', html: '<p>hi</p>' });
+  return (
+    !badChannel.success &&
+    badChannel.error.issues.some((i) => i.code === 'custom') &&
+    !badContent.success &&
+    badContent.error.issues.some((i) => i.code === 'custom')
+  );
+});
+
+assert('zod v4 TreeNode recursive strict validation', () => {
+  const ok = TreeNodeSchema.safeParse({
+    value: 'root',
+    children: [{ value: 'leaf', children: [] }],
+  });
+  const badChild = TreeNodeSchema.safeParse({
+    value: 'root',
+    children: [{ value: 'leaf', extraNested: 1, children: [] }],
+  });
+  return ok.success && !badChild.success;
+});
+
+// Strict CSP mode (z.config({ jitless: true })) in a fresh process before schema construction
+assert('zod v4 jitless mode validates generated schemas in a fresh CSP-restricted process', () => {
+  const jitlessScript = fileURLToPath(new URL('./validate_jitless_test.js', import.meta.url));
+  execFileSync(process.execPath, ['--disallow-code-generation-from-strings', jitlessScript], {
+    stdio: 'pipe',
+  });
+  return true;
 });
 
 console.log(`\n1..${total}`);

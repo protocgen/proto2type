@@ -520,3 +520,152 @@ func TestTsZodConstraints_PatternSafeQuantifier(t *testing.T) {
 		t.Error("safe pattern should NOT emit WARN")
 	}
 }
+
+func TestTsZodConstraints_StringField_V4(t *testing.T) {
+	f := &DomainField{
+		Kind:       FieldKindScalar,
+		ScalarKind: protoreflect.StringKind,
+		ValidateConstraints: &ValidateConstraints{
+			MinLength: uint64Ptr(3),
+			MaxLength: uint64Ptr(100),
+			Email:     true,
+			URI:       true,
+			UUID:      true,
+			IP:        true,
+			Pattern:   "^[a-z]+$",
+		},
+	}
+	opts := &Options{TSZodVersion: "v4"}
+	got := tsZodConstraints(f, opts)
+
+	expected := `.regex(new RegExp("^[a-z]+$", "u"), { message: "must match pattern" }).refine(v => [...v].length >= 3, { message: "must be at least 3 characters" }).refine(v => [...v].length <= 100, { message: "must be at most 100 characters" }).refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" }).refine(v => v === "" || z.url({ protocol: /^https?$/i }).safeParse(v).success, { message: "must be a valid http(s) URL" }).refine(v => v === "" || z.uuid().safeParse(v).success, { message: "must be a valid uuid" }).refine(v => v === "" || z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success, { message: "must be a valid ip" })`
+	if got != expected {
+		t.Errorf("got %q, want %q", got, expected)
+	}
+
+	for _, deprecated := range []string{"z.string().ip()", "z.string().email()", "z.string().url()", "z.string().uuid()"} {
+		if strings.Contains(got, deprecated) {
+			t.Errorf("Zod v4 output must not contain %q, got %s", deprecated, got)
+		}
+	}
+}
+
+func TestTsOneofVariantZodConstraints_V4(t *testing.T) {
+	v := &OneofVariant{
+		Kind:       FieldKindScalar,
+		ScalarKind: protoreflect.StringKind,
+		ValidateConstraints: &ValidateConstraints{
+			Email: true,
+			URI:   true,
+			UUID:  true,
+			IP:    true,
+		},
+	}
+	opts := &Options{TSZodVersion: "v4"}
+	got := tsOneofVariantZodConstraints(v, opts)
+	expected := `.refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" }).refine(v => v === "" || z.url({ protocol: /^https?$/i }).safeParse(v).success, { message: "must be a valid http(s) URL" }).refine(v => v === "" || z.uuid().safeParse(v).success, { message: "must be a valid uuid" }).refine(v => v === "" || z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success, { message: "must be a valid ip" })`
+	if got != expected {
+		t.Errorf("got %q, want %q", got, expected)
+	}
+	for _, deprecated := range []string{"z.string().email()", "z.string().url()", "z.string().uuid()", "z.string().ip()"} {
+		if strings.Contains(got, deprecated) {
+			t.Errorf("Zod v4 oneof output must not contain %q, got %s", deprecated, got)
+		}
+	}
+}
+
+func TestTsFieldZodExpr_WrapperString_V4(t *testing.T) {
+	f := &DomainField{
+		Kind: FieldKindWrapperString,
+		ValidateConstraints: &ValidateConstraints{
+			Email: true,
+			IP:    true,
+		},
+	}
+	opts := &Options{
+		Validate:     "true",
+		TSZodVersion: "v4",
+	}
+	got := tsFieldZodExpr(f, opts)
+	if !strings.Contains(got, "z.email()") {
+		t.Errorf("expected z.email() in wrapper field, got %q", got)
+	}
+	if !strings.Contains(got, "z.ipv4().safeParse(v).success || z.ipv6().safeParse(v).success") {
+		t.Errorf("expected z.ipv4()/z.ipv6() in wrapper field, got %q", got)
+	}
+	if !strings.HasSuffix(got, ".nullish()") {
+		t.Errorf("expected wrapper field to end with .nullish(), got %q", got)
+	}
+}
+
+func TestTsZodConstraints_FloatBoundsAndEnumNotInAndConst(t *testing.T) {
+	opts := &Options{TSZodVersion: "v4"}
+
+	t.Run("float and wrapper double bounds use typeof check", func(t *testing.T) {
+		for _, field := range []*DomainField{
+			{
+				Kind:       FieldKindScalar,
+				ScalarKind: protoreflect.FloatKind,
+				ValidateConstraints: &ValidateConstraints{
+					Gt:  strPtr("0"),
+					Lte: strPtr("100"),
+				},
+			},
+			{
+				Kind:       FieldKindScalar,
+				ScalarKind: protoreflect.DoubleKind,
+				ValidateConstraints: &ValidateConstraints{
+					Gte: strPtr("0"),
+					Lt:  strPtr("1000"),
+				},
+			},
+			{
+				Kind: FieldKindWrapperDouble,
+				ValidateConstraints: &ValidateConstraints{
+					Gte: strPtr("0"),
+				},
+			},
+		} {
+			got := tsZodConstraints(field, opts)
+			if !strings.Contains(got, `typeof v === "number"`) {
+				t.Errorf("expected typeof v === \"number\" guard, got %q", got)
+			}
+			for _, bad := range []string{".gt(", ".gte(", ".lt(", ".lte("} {
+				if strings.Contains(got, bad) {
+					t.Errorf("float/double must not use %q directly on ZodUnion, got %q", bad, got)
+				}
+			}
+		}
+	})
+
+	t.Run("enum not_in maps numbers to proto value names", func(t *testing.T) {
+		f := &DomainField{
+			Kind: FieldKindEnum,
+			EnumValueNames: map[int32]string{
+				0: "STATUS_UNSPECIFIED",
+				1: "STATUS_ACTIVE",
+			},
+			ValidateConstraints: &ValidateConstraints{
+				NotIn: []string{"0"},
+			},
+		}
+		got := tsZodConstraints(f, opts)
+		want := `.refine((v): boolean => !["STATUS_UNSPECIFIED"].includes(v), { message: "must not be one of [STATUS_UNSPECIFIED]" })`
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("string const returns explicit boolean to prevent literal narrowing", func(t *testing.T) {
+		c := `"1"`
+		f := &DomainField{
+			Kind:                FieldKindScalar,
+			ScalarKind:          protoreflect.StringKind,
+			ValidateConstraints: &ValidateConstraints{Const: &c},
+		}
+		got := tsZodConstraints(f, opts)
+		if !strings.Contains(got, `(v): boolean => v === "1"`) {
+			t.Errorf("expected explicit boolean return on string const refine, got %q", got)
+		}
+	})
+}

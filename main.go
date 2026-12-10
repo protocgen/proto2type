@@ -42,6 +42,11 @@ func (p presetFlag) Set(val string) error {
 		p.opts.TSStrict = true
 		p.opts.TSExplicitTypes = true
 		p.opts.Validate = "true"
+	case "zod-v4-strict":
+		p.opts.TSZodVersion = "v4"
+		p.opts.TSStrict = true
+		p.opts.TSExplicitTypes = true
+		p.opts.Validate = "true"
 	case "types-only":
 		p.opts.TSTypesOnly = true
 	}
@@ -80,10 +85,11 @@ func main() {
 	flags.StringVar(&opts.TSEnumStyle, "ts_enum_style", "enum", "TypeScript: enum style (enum, native)")
 	flags.BoolVar(&opts.TSExplicitTypes, "ts_explicit_types", true, "TypeScript: emit explicit interface types")
 	flags.StringVar(&opts.TSZodImport, "ts_zod_import", "zod", "TypeScript: Zod import path")
+	flags.StringVar(&opts.TSZodVersion, "ts_zod_version", "v3", "TypeScript: Zod version target (v3, v4)")
 	flags.BoolVar(&opts.TSTypesOnly, "ts_types_only", false, "TypeScript: emit plain types without Zod")
 	flags.BoolVar(&opts.TSStrict, "ts_strict", false, "TypeScript: append .strict() to reject unknown fields")
 	flags.StringVar(&opts.TSOutputSuffix, "ts_output_suffix", ".type", "TypeScript: output file suffix (default .type)")
-	flags.Var(presetFlag{opts: opts}, "ts_preset", "TypeScript: preset (zod-strict, types-only)")
+	flags.Var(presetFlag{opts: opts}, "ts_preset", "TypeScript: preset (zod-strict, zod-v4-strict, types-only)")
 	flags.BoolVar(&opts.GoConstructor, "go_constructor", true, "generate NewXxx() constructors for types with required fields")
 	flags.StringVar(&opts.JSONSchemaPreset, "jsonschema_preset", "", "JSON Schema preset: draft2020-12, openai-strict, gemini")
 	flags.StringVar(&opts.JSONSchemaFieldNames, "jsonschema_field_names", "snake_case", "JSON Schema property names: snake_case, camelCase")
