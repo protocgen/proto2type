@@ -606,3 +606,108 @@ func TestGenerateTsFieldMask_RequiredVsOptionalMessage(t *testing.T) {
 		t.Errorf("expected optional message field to preserve undefined fallback, got:\n%s", content)
 	}
 }
+
+func TestGenerateTypeScript_PureIIFEWrapping(t *testing.T) {
+	fds := buildFileDescriptorSet(t)
+
+	for _, tc := range []struct {
+		name  string
+		proto string
+		opts  *Options
+		wants []string
+		bans  []string
+	}{
+		{
+			name:  "zod v4 strict non-native enum wraps _safeKey, enum, and strictObject in pure IIFEs",
+			proto: "user.proto",
+			opts: &Options{
+				Lang:            "typescript",
+				Domain:          true,
+				TSExplicitTypes: true,
+				TSStrict:        true,
+				Validate:        "true",
+				TSZodImport:     "zod",
+				TSZodVersion:    "v4",
+			},
+			wants: []string{
+				"const _safeKey = /* @__PURE__ */ (() => z.string().refine(",
+				"{ message: 'reserved key name' }))();",
+				`export const UserStatusSchema = /* @__PURE__ */ (() => z.enum(["USER_STATUS_UNSPECIFIED",`,
+				`).or(z.string()))();`,
+				"export const AddressSchema = /* @__PURE__ */ (() => z.strictObject({",
+				"  country: z.string().default(\"\"),\n}))();",
+				"export const UserSchema = /* @__PURE__ */ (() => z.strictObject({",
+				"export const CategorySchema: z.ZodType<Category> = /* @__PURE__ */ z.lazy(() => z.strictObject({",
+			},
+			bans: []string{
+				"const _safeKey = z.string()",
+				"export const UserStatusSchema = /* @__PURE__ */ z.enum([",
+				"export const AddressSchema = /* @__PURE__ */ z.strictObject({",
+				"export const UserSchema = /* @__PURE__ */ z.strictObject({",
+			},
+		},
+		{
+			name:  "zod v3 non-strict wraps object schemas in pure IIFEs and native enum keeps single pure call",
+			proto: "complex.proto",
+			opts: &Options{
+				Lang:         "typescript",
+				Domain:       true,
+				TSEnumStyle:  "native",
+				TSZodImport:  "zod",
+				TSZodVersion: "v3",
+			},
+			wants: []string{
+				"export const PrioritySchema = /* @__PURE__ */ z.nativeEnum(Priority);",
+				"export const SettingsSchema = /* @__PURE__ */ (() => z.object({",
+				"export const NotificationSchema = /* @__PURE__ */ (() => z.object({",
+			},
+			bans: []string{
+				"export const SettingsSchema = /* @__PURE__ */ z.object({",
+				"export const NotificationSchema = /* @__PURE__ */ z.object({",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gen := newPlugin(t, fds, []string{tc.proto})
+			for _, f := range gen.Files {
+				if f.Generate {
+					if err := generateTypeScript(gen, f, tc.opts); err != nil {
+						t.Fatalf("generateTypeScript: %v", err)
+					}
+				}
+			}
+			content := extractTSOutput(t, gen)
+			for _, want := range tc.wants {
+				if !strings.Contains(content, want) {
+					t.Errorf("expected output to contain %q", want)
+				}
+			}
+			for _, ban := range tc.bans {
+				if strings.Contains(content, ban) {
+					t.Errorf("expected output NOT to contain unwrapped %q", ban)
+				}
+			}
+		})
+	}
+}
+
+func TestIrNeedsSafeKey_OneofStruct(t *testing.T) {
+	ir := &DomainFile{
+		Messages: []*DomainMessage{
+			{
+				Name: "OneofStructHolder",
+				Oneofs: []*DomainOneof{
+					{
+						FieldName: "payload",
+						Variants: []*OneofVariant{
+							{Kind: FieldKindStruct, ProtoName: "struct_val"},
+						},
+					},
+				},
+			},
+		},
+	}
+	if !irNeedsSafeKey(ir) {
+		t.Fatal("expected irNeedsSafeKey to return true when FieldKindStruct is inside a oneof variant")
+	}
+}

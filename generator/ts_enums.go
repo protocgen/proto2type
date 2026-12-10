@@ -52,6 +52,6 @@ func writeTSEnum(g *protogen.GeneratedFile, e *DomainEnum, opts *Options) {
 		// Default: z.enum with explicit type to avoid z.infer collapse on .or(z.string()).
 		g.P("export type ", e.Name, " = ", strings.Join(vals, " | "), " | (string & {});")
 		g.P("// Note: Numeric enum values should be converted to strings before passing to this schema.")
-		g.P("export const ", e.Name, "Schema = /* @__PURE__ */ z.enum([", strings.Join(vals, ", "), "]).or(z.string());")
+		g.P("export const ", e.Name, "Schema = /* @__PURE__ */ (() => z.enum([", strings.Join(vals, ", "), "]).or(z.string()))();")
 	}
 }

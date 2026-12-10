@@ -96,7 +96,7 @@ func writeTSFile(g *protogen.GeneratedFile, ir *DomainFile, opts *Options, gener
 	g.P()
 
 	if !opts.TSTypesOnly && irNeedsSafeKey(ir) {
-		g.P(`const _safeKey = z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' });`)
+		g.P(`const _safeKey = /* @__PURE__ */ (() => z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' }))();`)
 		g.P()
 	}
 
@@ -240,10 +240,8 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 	} else {
 		if opts.TSExplicitTypes {
 			writeTSExplicitInterface(g, m, opts)
-			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ ", objFn, "({")
-		} else {
-			g.P("export const ", m.Name, "Schema = /* @__PURE__ */ ", objFn, "({")
 		}
+		g.P("export const ", m.Name, "Schema = /* @__PURE__ */ (() => ", objFn, "({")
 	}
 
 	// Emit regular fields.
@@ -294,9 +292,9 @@ func writeTSMessage(g *protogen.GeneratedFile, m *DomainMessage, opts *Options) 
 		// Chain .superRefine() to enforce mutual exclusion of oneof variants.
 		g.P("})" + strict + ".superRefine((data, ctx) => {")
 		emitOneofExclusivity(g, m.Name, exclusiveOneofs, opts)
-		g.P("});")
+		g.P("}))();")
 	} else {
-		g.P("})" + strict + ";")
+		g.P("})" + strict + ")();")
 	}
 
 	if !recursive && !opts.TSExplicitTypes {
@@ -521,12 +519,19 @@ func tsOneofVariantZodType(v *OneofVariant, opts *Options) string {
 }
 
 // irNeedsSafeKey returns true if any message in the IR has a map field
-// or a Struct-typed WKT field that would use the _safeKey constant.
+// or a Struct-typed WKT field (regular or oneof) that would use the _safeKey constant.
 func irNeedsSafeKey(ir *DomainFile) bool {
 	for _, msg := range ir.Messages {
 		for _, f := range msg.Fields {
 			if f.IsMap || f.Kind == FieldKindStruct {
 				return true
+			}
+		}
+		for _, o := range msg.Oneofs {
+			for _, v := range o.Variants {
+				if v.Kind == FieldKindStruct {
+					return true
+				}
 			}
 		}
 	}

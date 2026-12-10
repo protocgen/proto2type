@@ -5,12 +5,12 @@
 // This generated code uses JavaScript's RegExp (backtracking). Review patterns for ReDoS.
 import { z } from "zod";
 
-const _safeKey = z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' });
+const _safeKey = /* @__PURE__ */ (() => z.string().refine(k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype', { message: 'reserved key name' }))();
 
 /** UserStatus represents the user's account status. */
 export type UserStatus = "USER_STATUS_UNSPECIFIED" | "USER_STATUS_ACTIVE" | "USER_STATUS_SUSPENDED" | "USER_STATUS_DELETED" | (string & {});
 // Note: Numeric enum values should be converted to strings before passing to this schema.
-export const UserStatusSchema = /* @__PURE__ */ z.enum(["USER_STATUS_UNSPECIFIED", "USER_STATUS_ACTIVE", "USER_STATUS_SUSPENDED", "USER_STATUS_DELETED"]).or(z.string());
+export const UserStatusSchema = /* @__PURE__ */ (() => z.enum(["USER_STATUS_UNSPECIFIED", "USER_STATUS_ACTIVE", "USER_STATUS_SUSPENDED", "USER_STATUS_DELETED"]).or(z.string()))();
 
 /** Address is a nested message. */
 export interface Address {
@@ -20,13 +20,13 @@ export interface Address {
   zip: string;
   country: string;
 }
-export const AddressSchema = /* @__PURE__ */ z.strictObject({
+export const AddressSchema = /* @__PURE__ */ (() => z.strictObject({
   street: z.string().refine(v => [...v].length >= 1, { message: "must be at least 1 characters" }).default(""),
   city: z.string().refine(v => [...v].length >= 1, { message: "must be at least 1 characters" }).default(""),
   state: z.string().refine(v => [...v].length >= 2, { message: "must be at least 2 characters" }).refine(v => [...v].length <= 2, { message: "must be at most 2 characters" }).default(""),
   zip: z.string().regex(new RegExp("^[0-9]{5}(-[0-9]{4})?$", "u"), { message: "must match pattern" }).default(""),
   country: z.string().default(""),
-});
+}))();
 
 export function applyFieldMaskAddress(dst: Address, src: Address, paths: string[]): void {
   for (const path of paths) {
@@ -55,10 +55,10 @@ export interface Tag {
   key: string;
   value: string;
 }
-export const TagSchema = /* @__PURE__ */ z.strictObject({
+export const TagSchema = /* @__PURE__ */ (() => z.strictObject({
   key: z.string().default(""),
   value: z.string().default(""),
-});
+}))();
 
 export function applyFieldMaskTag(dst: Tag, src: Tag, paths: string[]): void {
   for (const path of paths) {
@@ -122,7 +122,7 @@ export interface User {
   contactEmail?: string | null;
   contactPhone?: string | null;
 }
-export const UserSchema = /* @__PURE__ */ z.strictObject({
+export const UserSchema = /* @__PURE__ */ (() => z.strictObject({
   id: z.string().default(""),
   email: z.string().refine(v => v === "" || z.email().safeParse(v).success, { message: "must be a valid email" }).default(""),
   displayName: z.string().refine(v => [...v].length >= 1, { message: "must be at least 1 characters" }).refine(v => [...v].length <= 255, { message: "must be at most 255 characters" }).default(""),
@@ -180,7 +180,7 @@ export const UserSchema = /* @__PURE__ */ z.strictObject({
       path: [_User_contactMethodKeys.find(k => (data as Record<string, unknown>)[k] !== undefined && (data as Record<string, unknown>)[k] !== null) || _User_contactMethodKeys[0]],
     });
   }
-});
+}))();
 
 export function applyFieldMaskUser(dst: User, src: User, paths: string[]): void {
   for (const path of paths) {
