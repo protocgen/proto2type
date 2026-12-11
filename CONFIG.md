@@ -100,18 +100,23 @@ When `lang=typescript`:
 
 ##### JSON Schema Plugin Options
 
-When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`):
+When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`, or `*_toolschema.pb.go` with `jsonschema_go_embed=true`):
 
 | Option | Default | Description |
 |---|---|---|
-| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, or `gemini` |
+| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, `gemini`, or `llm-tool` |
 | `jsonschema_field_names` | `snake_case` | Property naming: `snake_case` or `camelCase` |
 | `jsonschema_root_message` | _(none)_ | Emit a single message at root with only transitively reachable `$defs` |
 | `jsonschema_per_message` | `false` | Emit one self-contained `.schema.json` per top-level message |
 | `jsonschema_additional_properties` | _(preset)_ | Override `additionalProperties` on object schemas (`true`, `false`) |
-| `jsonschema_int64` | `integer` | 64-bit integer type: `integer` or `string` |
-| `jsonschema_enum_style` | `short` | Enum values: `short` (lowercase snake_case without `*_UNSPECIFIED`), `proto`, or `integer` |
-| `jsonschema_exclude_output_only` | `false` | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` |
+| `jsonschema_int64` | _(preset)_ | 64-bit integer type: `integer` or `string` (`string` for `llm-tool`, `integer` otherwise) |
+| `jsonschema_enum_style` | _(preset)_ | Enum values: `short`, `proto`, or `integer` (`proto` for `llm-tool`, `short` otherwise) |
+| `jsonschema_exclude_output_only` | _(preset)_ | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` (`true` for `llm-tool`) |
+| `jsonschema_infer_required` | _(preset)_ | Infer `required` fields from zero-value `protovalidate` violations (`true` for `llm-tool`) |
+| `jsonschema_omit_unspecified_enums` | _(preset)_ | Omit zero-value `*_UNSPECIFIED` enum values (`true` for `llm-tool` and `short`) |
+| `jsonschema_inline_refs` | _(preset)_ | Inline enums and non-cyclic messages directly instead of `$defs`/`$ref` (`true` for `llm-tool`) |
+| `jsonschema_go_embed` | `false` | Emit Go `*_toolschema.pb.go` (`ToolSchema_<Msg>()`) and `toolschema_catalog.pb.go` (`LookupToolSchema`) |
+| `jsonschema_exclude_types` | _(none)_ | `+`-separated (or repeated) proto message full names to exclude from emitted schemas |
 
 ### `backend`
 
@@ -259,18 +264,23 @@ Behavior per language:
 
 ##### JSON Schema Plugin Options
 
-When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`):
+When `lang=jsonschema` (file suffix: `{proto_name}.schema.json` or `{proto_name}_{message}.schema.json`, or `*_toolschema.pb.go` with `jsonschema_go_embed=true`):
 
 | Option | Default | Description |
 |---|---|---|
-| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, or `gemini` |
+| `jsonschema_preset` | `draft2020-12` | Preset: `draft2020-12`, `openai-strict`, `gemini`, or `llm-tool` |
 | `jsonschema_field_names` | `snake_case` | Property naming: `snake_case` or `camelCase` |
 | `jsonschema_root_message` | _(none)_ | Emit a single message at root with only transitively reachable `$defs` |
 | `jsonschema_per_message` | `false` | Emit one self-contained `.schema.json` per top-level message |
 | `jsonschema_additional_properties` | _(preset)_ | Override `additionalProperties` on object schemas (`true`, `false`) |
-| `jsonschema_int64` | `integer` | 64-bit integer type: `integer` or `string` |
-| `jsonschema_enum_style` | `short` | Enum values: `short` (lowercase snake_case without `*_UNSPECIFIED`), `proto`, or `integer` |
-| `jsonschema_exclude_output_only` | `false` | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` |
+| `jsonschema_int64` | _(preset)_ | 64-bit integer type: `integer` or `string` (`string` for `llm-tool`, `integer` otherwise) |
+| `jsonschema_enum_style` | _(preset)_ | Enum values: `short`, `proto`, or `integer` (`proto` for `llm-tool`, `short` otherwise) |
+| `jsonschema_exclude_output_only` | _(preset)_ | Omit fields with `google.api.field_behavior = OUTPUT_ONLY` (`true` for `llm-tool`) |
+| `jsonschema_infer_required` | _(preset)_ | Infer `required` fields from zero-value `protovalidate` violations (`true` for `llm-tool`) |
+| `jsonschema_omit_unspecified_enums` | _(preset)_ | Omit zero-value `*_UNSPECIFIED` enum values (`true` for `llm-tool` and `short`) |
+| `jsonschema_inline_refs` | _(preset)_ | Inline enums and non-cyclic messages directly instead of `$defs`/`$ref` (`true` for `llm-tool`) |
+| `jsonschema_go_embed` | `false` | Emit Go `*_toolschema.pb.go` (`ToolSchema_<Msg>()`) and `toolschema_catalog.pb.go` (`LookupToolSchema`) |
+| `jsonschema_exclude_types` | _(none)_ | `+`-separated (or repeated) proto message full names to exclude from emitted schemas |
 | `ts_int64` | `string` | TypeScript: int64 representation (string, bigint) |
 | `ts_enum_style` | `enum` | TypeScript: enum style (enum, native) |
 | `ts_explicit_types` | `true` | TypeScript: emit explicit interface types |

@@ -2,14 +2,81 @@ package generator
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
 
+	"buf.build/go/protovalidate"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
+var (
+	sharedProtoValidatorOnce sync.Once
+	sharedProtoValidator     protovalidate.Validator
+	sharedProtoValidatorErr  error
+)
+
+func getSharedProtoValidator() (protovalidate.Validator, error) {
+	sharedProtoValidatorOnce.Do(func() {
+		sharedProtoValidator, sharedProtoValidatorErr = protovalidate.New()
+	})
+	return sharedProtoValidator, sharedProtoValidatorErr
+}
+
+func inferRequiredFields(m *DomainMessage, ctx *jsContext) (map[string]bool, error) {
+	if ctx == nil || !ctx.cfg.inferRequired || m == nil || m.ProtoMsg == nil {
+		return nil, nil
+	}
+	validator, err := getSharedProtoValidator()
+	if err != nil {
+		return nil, fmt.Errorf("proto2type: init protovalidate: %w", err)
+	}
+	zeroMsg := dynamicpb.NewMessage(m.ProtoMsg.Desc)
+	err = validator.Validate(zeroMsg)
+	if err == nil {
+		return nil, nil
+	}
+	var rtErr *protovalidate.RuntimeError
+	if errors.As(err, &rtErr) {
+		return nil, nil
+	}
+	var valErr *protovalidate.ValidationError
+	if !errors.As(err, &valErr) {
+		return nil, fmt.Errorf("proto2type: protovalidate zero-value check on %s: %w", m.FullName, err)
+	}
+
+	realOneofs := make(map[string]bool)
+	oneofs := m.ProtoMsg.Desc.Oneofs()
+	for i := 0; i < oneofs.Len(); i++ {
+		oo := oneofs.Get(i)
+		if !oo.IsSynthetic() {
+			realOneofs[string(oo.Name())] = true
+		}
+	}
+
+	inferred := make(map[string]bool)
+	for _, v := range valErr.Violations {
+		if v == nil || v.Proto == nil {
+			continue
+		}
+		elems := v.Proto.GetField().GetElements()
+		if len(elems) != 1 {
+			continue
+		}
+		fname := elems[0].GetFieldName()
+		if fname == "" || realOneofs[fname] {
+			continue
+		}
+		inferred[fname] = true
+	}
+	return inferred, nil
+}
+
 func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *ValidateConstraints, ctx *jsContext) error {
-	if !ctx.cfg.emitValidation || vc == nil || vc.IgnoreEmpty {
+	if !ctx.cfg.emitValidation || vc == nil {
 		return nil
 	}
 
@@ -35,6 +102,26 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 		if vc.Unique && ctx.cfg.preset == "draft2020-12" {
 			schema["uniqueItems"] = true
 		}
+		if vc.Items != nil {
+			if itemSchema, ok := schema["items"].(map[string]any); ok {
+				itemField := &DomainField{
+					Name:            f.Name + "[]",
+					Kind:            f.Kind,
+					ScalarKind:      f.ScalarKind,
+					MessageTypeName: f.MessageTypeName,
+					MessageFullName: f.MessageFullName,
+					EnumTypeName:    f.EnumTypeName,
+					EnumFullName:    f.EnumFullName,
+					ProtoField:      f.ProtoField,
+				}
+				if err := applyJSONSchemaConstraints(itemSchema, itemField, vc.Items, ctx); err != nil {
+					return err
+				}
+				if len(vc.Items.CELMessages) > 0 && (!ctx.cfg.isOpenAIStrict || itemSchema["$ref"] == nil) {
+					appendSchemaDescription(itemSchema, "Constraints: "+strings.Join(uniqueNonEmptyStrings(vc.Items.CELMessages), "; "))
+				}
+			}
+		}
 		return nil
 	}
 
@@ -43,8 +130,14 @@ func applyJSONSchemaConstraints(schema map[string]any, f *DomainField, vc *Valid
 		return nil
 	}
 
-	if f.Kind == FieldKindEnum && len(vc.In) > 0 {
-		return applyJSONSchemaEnumInConstraint(schema, f.Name, fieldEnumFullName(f), vc, ctx)
+	if f.Kind == FieldKindEnum {
+		if len(vc.In) > 0 {
+			return applyJSONSchemaEnumInConstraint(schema, f.Name, fieldEnumFullName(f), vc, ctx)
+		}
+		if len(vc.NotIn) > 0 {
+			return applyJSONSchemaEnumNotInConstraint(schema, f.Name, fieldEnumFullName(f), vc, ctx)
+		}
+		return nil
 	}
 
 	if isJSONSchemaNumericField(f, ctx.cfg.int64Style) {
@@ -87,13 +180,20 @@ func applyJSONSchemaStringConstraints(schema map[string]any, vc *ValidateConstra
 	if len(vc.In) > 0 {
 		inVals := make([]string, 0, len(vc.In))
 		for _, raw := range vc.In {
+			val := raw
 			if unquoted, err := strconv.Unquote(raw); err == nil {
-				inVals = append(inVals, unquoted)
-			} else {
-				inVals = append(inVals, raw)
+				val = unquoted
 			}
+			if vc.IgnoreEmpty && val == "" {
+				continue
+			}
+			inVals = append(inVals, val)
 		}
-		schema["enum"] = inVals
+		if len(inVals) > 0 {
+			schema["enum"] = inVals
+		} else if vc.IgnoreEmpty {
+			schema["maxLength"] = uint64(0)
+		}
 	}
 	if len(vc.NotIn) > 0 && preset == "draft2020-12" {
 		notVals := make([]string, 0, len(vc.NotIn))
@@ -125,8 +225,15 @@ func applyJSONSchemaEnumInConstraint(schema map[string]any, fieldLabel, enumFull
 	for _, v := range de.Values {
 		byNumber[fmt.Sprintf("%d", v.Number)] = v
 	}
+	notInSet := make(map[string]bool, len(vc.NotIn))
+	for _, raw := range vc.NotIn {
+		notInSet[raw] = true
+	}
 	allowed := make([]any, 0, len(vc.In))
 	for _, idStr := range vc.In {
+		if notInSet[idStr] {
+			continue
+		}
 		if v := byNumber[idStr]; v != nil {
 			allowed = append(allowed, formatEnumValue(v, ctx.cfg.enumStyle))
 			continue
@@ -152,6 +259,136 @@ func applyJSONSchemaEnumInConstraint(schema map[string]any, fieldLabel, enumFull
 	}
 	schema["enum"] = allowed
 	return nil
+}
+
+func applyJSONSchemaEnumNotInConstraint(schema map[string]any, fieldLabel, enumFullName string, vc *ValidateConstraints, ctx *jsContext) error {
+	if enumFullName == "google.protobuf.NullValue" {
+		for _, idStr := range vc.NotIn {
+			if idStr == "0" {
+				return fmt.Errorf("proto2type: field %s google.protobuf.NullValue excludes 0, leaving no valid JSON value", fieldLabel)
+			}
+		}
+		return nil
+	}
+	de := ctx.lookupEnumByFullName(enumFullName)
+	if de == nil {
+		return fmt.Errorf("proto2type: unresolved enum %q for field %s", enumFullName, fieldLabel)
+	}
+	excluded := make(map[string]bool, len(vc.NotIn))
+	for _, idStr := range vc.NotIn {
+		excluded[idStr] = true
+	}
+	allowed := make([]any, 0, len(de.Values))
+	for _, v := range de.Values {
+		if excluded[fmt.Sprintf("%d", v.Number)] {
+			continue
+		}
+		if ctx.cfg.omitUnspecifiedEnums && isUnspecifiedEnumValue(v) && len(de.Values) > 1 {
+			continue
+		}
+		allowed = append(allowed, formatEnumValue(v, ctx.cfg.enumStyle))
+	}
+	if len(allowed) == 0 {
+		return fmt.Errorf("proto2type: field %s enum not_in leaves no representable values with jsonschema_enum_style=%s", fieldLabel, ctx.cfg.enumStyle)
+	}
+	delete(schema, "$ref")
+	if ctx.cfg.enumStyle == "integer" {
+		schema["type"] = "integer"
+	} else {
+		schema["type"] = "string"
+	}
+	schema["enum"] = allowed
+	return nil
+}
+
+func formatInt64BoundsHint(f *DomainField, vc *ValidateConstraints, ctx *jsContext) string {
+	if ctx == nil || !ctx.cfg.isLLMTool || ctx.cfg.int64Style != "string" || vc == nil {
+		return ""
+	}
+	if !isJSONSchema64BitIntField(f) {
+		return ""
+	}
+	isUnsigned := f.Kind == FieldKindWrapperUInt64 ||
+		(f.Kind == FieldKindScalar && (f.ScalarKind == protoreflect.Uint64Kind || f.ScalarKind == protoreflect.Fixed64Kind))
+
+	var lowerPart, upperPart string
+	var lowerRaw, upperRaw string
+	var isStrictLower, isStrictUpper bool
+	if vc.Gt != nil {
+		lowerRaw = *vc.Gt
+		lowerPart = "> " + lowerRaw
+		isStrictLower = true
+	} else if vc.Gte != nil {
+		lowerRaw = *vc.Gte
+		lowerPart = ">= " + lowerRaw
+	}
+	if vc.Lt != nil {
+		upperRaw = *vc.Lt
+		upperPart = "< " + upperRaw
+		isStrictUpper = true
+	} else if vc.Lte != nil {
+		upperRaw = *vc.Lte
+		upperPart = "<= " + upperRaw
+	}
+
+	var parts []string
+	if lowerPart != "" && upperPart != "" {
+		isReversed := false
+		if isUnsigned {
+			lv, lerr := strconv.ParseUint(lowerRaw, 10, 64)
+			uv, uerr := strconv.ParseUint(upperRaw, 10, 64)
+			if lerr == nil && uerr == nil {
+				c := cmp.Compare(lv, uv)
+				isReversed = c > 0 || (c == 0 && (isStrictLower || isStrictUpper))
+			}
+		} else {
+			lv, lerr := strconv.ParseInt(lowerRaw, 10, 64)
+			uv, uerr := strconv.ParseInt(upperRaw, 10, 64)
+			if lerr == nil && uerr == nil {
+				c := cmp.Compare(lv, uv)
+				isReversed = c > 0 || (c == 0 && (isStrictLower || isStrictUpper))
+			}
+		}
+		if isReversed {
+			parts = append(parts, lowerPart+" or "+upperPart)
+		} else {
+			parts = append(parts, lowerPart+" and "+upperPart)
+		}
+	} else if lowerPart != "" {
+		parts = append(parts, lowerPart)
+	} else if upperPart != "" {
+		parts = append(parts, upperPart)
+	}
+
+	if vc.Const != nil {
+		parts = append(parts, "== "+*vc.Const)
+	}
+	if len(vc.In) > 0 {
+		parts = append(parts, "in ["+strings.Join(vc.In, ", ")+"]")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Integer string (" + strings.Join(parts, ", ") + ")."
+}
+
+func isJSONSchema64BitIntField(f *DomainField) bool {
+	if f == nil {
+		return false
+	}
+	if f.Kind == FieldKindWrapperInt64 || f.Kind == FieldKindWrapperUInt64 {
+		return true
+	}
+	if f.Kind != FieldKindScalar {
+		return false
+	}
+	switch f.ScalarKind {
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return true
+	default:
+		return false
+	}
 }
 
 func isJSONSchemaNumericField(f *DomainField, int64Style string) bool {

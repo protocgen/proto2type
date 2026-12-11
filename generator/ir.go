@@ -204,6 +204,8 @@ type DomainMessage struct {
 	ProtoMsg *protogen.Message
 	// PostgresTableName is the resolved physical PostgreSQL table name for this message.
 	PostgresTableName string
+	// ValidateCELMessages holds non-empty message strings from (buf.validate.message).cel rules.
+	ValidateCELMessages []string
 }
 
 // DomainField is the IR for a single message field.
@@ -393,6 +395,10 @@ type DomainOneof struct {
 	// ProtoGoName is the Go field name for this oneof in the generated proto struct.
 	// e.g. "ContactMethod" — used in ToProto as out.ContactMethod = ...
 	ProtoGoName string
+	// Required is true when (buf.validate.oneof).required = true.
+	Required bool
+	// Comment is the leading proto comment for this oneof group, if any.
+	Comment string
 }
 
 // OneofVariant is a single variant inside a oneof group.
@@ -434,6 +440,8 @@ type OneofVariant struct {
 	ProtoMessageGoIdent protogen.GoIdent
 	// ValidateConstraints holds buf/validate rules for this variant field.
 	ValidateConstraints *ValidateConstraints
+	// Comment is the leading proto comment for this variant field, cleaned.
+	Comment string
 	// NameOverride is the (proto2type.field).name value on this variant field, or empty.
 	NameOverride string
 	// ColumnMeta holds column-level metadata extracted from (proto2type.field).column
@@ -473,10 +481,14 @@ type ValidateConstraints struct {
 	NotIn []string // field must NOT be one of these values
 
 	// Repeated constraints
-	Unique bool // repeated items must be unique
+	Unique bool                 // repeated items must be unique
+	Items  *ValidateConstraints // repeated item-level constraints
 
 	// Enum constraints
 	DefinedOnly bool // enum value must be defined (not unknown)
+
+	// CEL rules
+	CELMessages []string // non-empty message strings from (buf.validate.field).cel
 
 	// Meta
 	IgnoreEmpty bool // skip validation when field is zero-value
@@ -494,7 +506,8 @@ func (c *ValidateConstraints) HasConstraints() bool {
 		c.MinItems != nil || c.MaxItems != nil ||
 		c.Len != nil || c.Prefix != "" || c.Suffix != "" || c.Contains != "" ||
 		c.Hostname || c.IP || c.Const != nil || len(c.In) > 0 || len(c.NotIn) > 0 ||
-		c.Unique || c.DefinedOnly || c.IgnoreEmpty
+		c.Unique || (c.Items != nil && c.Items.HasConstraints()) ||
+		c.DefinedOnly || len(c.CELMessages) > 0 || c.IgnoreEmpty
 }
 
 // ToPydanticArgs converts c into a slice of Pydantic Field(...) keyword argument strings.

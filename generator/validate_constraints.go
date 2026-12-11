@@ -3,6 +3,7 @@ package generator
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/compiler/protogen"
@@ -27,10 +28,23 @@ func extractValidateConstraints(field *protogen.Field) *ValidateConstraints {
 	if !ok || rules == nil {
 		return nil
 	}
+	return extractFieldRules(rules)
+}
+
+func extractFieldRules(rules *validate.FieldRules) *ValidateConstraints {
+	if rules == nil {
+		return nil
+	}
 
 	vc := &ValidateConstraints{
 		Required:    rules.GetRequired(),
 		IgnoreEmpty: rules.GetIgnore() == validate.Ignore_IGNORE_IF_ZERO_VALUE,
+	}
+
+	for _, celRule := range rules.GetCel() {
+		if msg := strings.TrimSpace(celRule.GetMessage()); msg != "" {
+			vc.CELMessages = append(vc.CELMessages, msg)
+		}
 	}
 
 	// String rules.
@@ -166,6 +180,9 @@ func extractValidateConstraints(field *protogen.Field) *ValidateConstraints {
 			v := rr.GetMaxItems()
 			vc.MaxItems = &v
 		}
+		if itemRules := rr.GetItems(); itemRules != nil {
+			vc.Items = extractFieldRules(itemRules)
+		}
 	}
 
 	// Map rules (min_pairs/max_pairs → MinItems/MaxItems).
@@ -250,6 +267,42 @@ func extractValidateConstraints(field *protogen.Field) *ValidateConstraints {
 		return nil
 	}
 	return vc
+}
+
+// extractMessageCELMessages reads non-empty CEL rule message strings from
+// the (buf.validate.message) extension on a proto message.
+func extractMessageCELMessages(msg *protogen.Message) []string {
+	if msg == nil {
+		return nil
+	}
+	opts, ok := msg.Desc.Options().(*descriptorpb.MessageOptions)
+	if !ok || opts == nil || !proto.HasExtension(opts, validate.E_Message) {
+		return nil
+	}
+	rules, ok := proto.GetExtension(opts, validate.E_Message).(*validate.MessageRules)
+	if !ok || rules == nil {
+		return nil
+	}
+	var out []string
+	for _, celRule := range rules.GetCel() {
+		if m := strings.TrimSpace(celRule.GetMessage()); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// extractOneofRequired reports whether (buf.validate.oneof).required is true on a oneof group.
+func extractOneofRequired(oneof *protogen.Oneof) bool {
+	if oneof == nil {
+		return false
+	}
+	opts, ok := oneof.Desc.Options().(*descriptorpb.OneofOptions)
+	if !ok || opts == nil || !proto.HasExtension(opts, validate.E_Oneof) {
+		return false
+	}
+	rules, ok := proto.GetExtension(opts, validate.E_Oneof).(*validate.OneofRules)
+	return ok && rules != nil && rules.GetRequired()
 }
 
 // extractInt32Bounds reads GreaterThan/LessThan oneof from Int32Rules.

@@ -93,10 +93,10 @@ func TestJSONSchema_Draft2020_UserProtoBundle(t *testing.T) {
 		t.Errorf("expected deprecated on old_field: %v", props["old_field"])
 	}
 
-	// IgnoreEmpty must skip field-level validation keywords in JSON Schema.
+	// IgnoreEmpty must preserve value bounds in JSON Schema while remaining optional.
 	handle := props["handle"].(map[string]any)
-	if _, exists := handle["pattern"]; exists {
-		t.Errorf("IgnoreEmpty field handle should not emit pattern: %v", handle)
+	if handle["pattern"] != "^[a-zA-Z0-9_]+$" || handle["minLength"] != float64(2) || handle["maxLength"] != float64(50) {
+		t.Errorf("IgnoreEmpty field handle should preserve value bounds: %v", handle)
 	}
 
 	// Computed fields are omitted just like in domain types.
@@ -138,6 +138,9 @@ func TestJSONSchema_Draft2020_UserProtoBundle(t *testing.T) {
 	reqSlice := toStringSlice(t, user["required"])
 	if !containsString(reqSlice, "email") || !containsString(reqSlice, "display_name") {
 		t.Errorf("User.required = %v, want email and display_name", reqSlice)
+	}
+	if containsString(reqSlice, "handle") {
+		t.Errorf("IgnoreEmpty field handle must not be in User.required: %v", reqSlice)
 	}
 
 	// Oneof mutual exclusion rule in draft2020-12.
@@ -518,9 +521,15 @@ func TestJSONSchema_PerMessageAndOptions(t *testing.T) {
 		{"unknown additional_properties", &Options{Lang: "jsonschema", Domain: true, JSONSchemaAdditionalProperties: "maybe"}},
 		{"unknown int64", &Options{Lang: "jsonschema", Domain: true, JSONSchemaInt64: "bigint"}},
 		{"unknown enum_style", &Options{Lang: "jsonschema", Domain: true, JSONSchemaEnumStyle: "camel"}},
+		{"unknown infer_required", &Options{Lang: "jsonschema", Domain: true, JSONSchemaInferRequired: "yes"}},
+		{"unknown omit_unspecified_enums", &Options{Lang: "jsonschema", Domain: true, JSONSchemaOmitUnspecifiedEnums: "yes"}},
+		{"unknown inline_refs", &Options{Lang: "jsonschema", Domain: true, JSONSchemaInlineRefs: "yes"}},
 		{"unknown root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaRootMessage: "DoesNotExist"}},
 		{"per_message + root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, JSONSchemaRootMessage: "User"}},
 		{"per_message + output_file", &Options{Lang: "jsonschema", Domain: true, JSONSchemaPerMessage: true, OutputFile: "out.json"}},
+		{"go_embed + per_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaGoEmbed: true, JSONSchemaPerMessage: true}},
+		{"go_embed + root_message", &Options{Lang: "jsonschema", Domain: true, JSONSchemaGoEmbed: true, JSONSchemaRootMessage: "User"}},
+		{"go_embed + output_file", &Options{Lang: "jsonschema", Domain: true, JSONSchemaGoEmbed: true, OutputFile: "out.go"}},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -175,7 +175,7 @@ type Options struct {
 	GoConstructor bool
 
 	// JSONSchemaPreset selects the JSON Schema dialect/compatibility preset:
-	// "" / "draft2020-12" (default), "openai-strict", or "gemini".
+	// "" / "draft2020-12" (default), "openai-strict", "gemini", or "llm-tool".
 	JSONSchemaPreset string
 
 	// JSONSchemaFieldNames controls property naming in emitted JSON Schemas:
@@ -191,22 +191,43 @@ type Options struct {
 	JSONSchemaPerMessage bool
 
 	// JSONSchemaAdditionalProperties overrides additionalProperties on object schemas:
-	// "" (preset default: "false" for openai-strict/gemini, omitted for draft2020-12),
+	// "" (preset default: "false" for openai-strict/gemini/llm-tool, omitted for draft2020-12),
 	// "true", or "false".
 	JSONSchemaAdditionalProperties string
 
 	// JSONSchemaInt64 controls 64-bit integer representation in JSON Schema:
-	// "" / "integer" (default) or "string".
+	// "" (preset default: "string" for llm-tool, "integer" otherwise), "integer", or "string".
 	JSONSchemaInt64 string
 
 	// JSONSchemaEnumStyle controls enum serialization in JSON Schema:
-	// "" / "short" (default: prefix-stripped lowercase snake_case, skipping *_UNSPECIFIED),
-	// "proto" (raw proto enum names), or "integer" (numeric values).
+	// "" (preset default: "proto" for llm-tool, "short" otherwise),
+	// "short" (prefix-stripped lowercase snake_case, skipping *_UNSPECIFIED),
+	// "proto" (proto enum names), or "integer" (numeric values).
 	JSONSchemaEnumStyle string
 
 	// JSONSchemaExcludeOutputOnly omits fields annotated with
 	// google.api.field_behavior = OUTPUT_ONLY from emitted JSON Schemas.
 	JSONSchemaExcludeOutputOnly bool
+
+	// JSONSchemaInferRequired infers required fields from zero-value protovalidate
+	// violations ("", "true", "false"; defaults to true for llm-tool).
+	JSONSchemaInferRequired string
+
+	// JSONSchemaOmitUnspecifiedEnums omits zero-value *_UNSPECIFIED / UNSPECIFIED
+	// enum values ("", "true", "false"; defaults to true for llm-tool and short).
+	JSONSchemaOmitUnspecifiedEnums string
+
+	// JSONSchemaInlineRefs inlines enums and non-cyclic messages directly instead of
+	// emitting $defs/$ref ("", "true", "false"; defaults to true for llm-tool).
+	JSONSchemaInlineRefs string
+
+	// JSONSchemaGoEmbed emits Go *_toolschema.pb.go and toolschema_catalog.pb.go
+	// files instead of .schema.json files when lang=jsonschema.
+	JSONSchemaGoEmbed bool
+
+	// JSONSchemaExcludeTypes lists comma-separated proto message full names
+	// (e.g. "azra.common.v1.AuditContext") whose fields are omitted from emitted schemas.
+	JSONSchemaExcludeTypes string
 
 	// Debug emits IR debug information to stderr when set.
 	Debug bool
@@ -441,9 +462,9 @@ func validateJSONSchemaOptions(opts *Options) error {
 		return fmt.Errorf("proto2type: jsonschema does not support backend %q", opts.Backend)
 	}
 	switch opts.JSONSchemaPreset {
-	case "", "draft2020-12", "openai-strict", "gemini":
+	case "", "draft2020-12", "openai-strict", "gemini", "llm-tool":
 	default:
-		return fmt.Errorf("proto2type: unknown jsonschema_preset %q (must be 'draft2020-12', 'openai-strict', or 'gemini')", opts.JSONSchemaPreset)
+		return fmt.Errorf("proto2type: unknown jsonschema_preset %q (must be 'draft2020-12', 'openai-strict', 'gemini', or 'llm-tool')", opts.JSONSchemaPreset)
 	}
 	switch opts.JSONSchemaFieldNames {
 	case "", "snake_case", "camelCase":
@@ -465,13 +486,42 @@ func validateJSONSchemaOptions(opts *Options) error {
 	default:
 		return fmt.Errorf("proto2type: unknown jsonschema_enum_style %q (must be 'short', 'proto', or 'integer')", opts.JSONSchemaEnumStyle)
 	}
+	if err := validateOptionalBoolString("jsonschema_infer_required", opts.JSONSchemaInferRequired); err != nil {
+		return err
+	}
+	if err := validateOptionalBoolString("jsonschema_omit_unspecified_enums", opts.JSONSchemaOmitUnspecifiedEnums); err != nil {
+		return err
+	}
+	if err := validateOptionalBoolString("jsonschema_inline_refs", opts.JSONSchemaInlineRefs); err != nil {
+		return err
+	}
 	if opts.JSONSchemaPerMessage && opts.JSONSchemaRootMessage != "" {
 		return fmt.Errorf("proto2type: jsonschema_per_message=true cannot be combined with jsonschema_root_message=%q", opts.JSONSchemaRootMessage)
+	}
+	if opts.JSONSchemaGoEmbed {
+		if opts.JSONSchemaPerMessage {
+			return fmt.Errorf("proto2type: jsonschema_go_embed=true cannot be combined with jsonschema_per_message=true")
+		}
+		if opts.JSONSchemaRootMessage != "" {
+			return fmt.Errorf("proto2type: jsonschema_go_embed=true cannot be combined with jsonschema_root_message=%q", opts.JSONSchemaRootMessage)
+		}
+		if opts.OutputFile != "" {
+			return fmt.Errorf("proto2type: jsonschema_go_embed=true cannot be combined with output_file=%q", opts.OutputFile)
+		}
 	}
 	if opts.JSONSchemaPreset == "openai-strict" && opts.JSONSchemaAdditionalProperties == "true" {
 		return fmt.Errorf("proto2type: jsonschema_additional_properties=true is incompatible with jsonschema_preset=openai-strict")
 	}
 	return nil
+}
+
+func validateOptionalBoolString(name, val string) error {
+	switch val {
+	case "", "true", "false":
+		return nil
+	default:
+		return fmt.Errorf("proto2type: unknown %s %q (must be '', 'true', or 'false')", name, val)
+	}
 }
 
 // ValidateOutputFileOptions checks that opts.OutputFile is safe and compatible
@@ -488,6 +538,9 @@ func ValidateOutputFileOptions(opts *Options, generatedFileCount int) error {
 	}
 	if opts.Lang == "jsonschema" && opts.JSONSchemaPerMessage {
 		return fmt.Errorf("output_file cannot be used with jsonschema_per_message=true")
+	}
+	if opts.Lang == "jsonschema" && opts.JSONSchemaGoEmbed {
+		return fmt.Errorf("output_file cannot be used with jsonschema_go_embed=true")
 	}
 	emitDomain := willEmitDomain(opts)
 	if emitDomain && opts.Backend != "" {

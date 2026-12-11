@@ -87,11 +87,12 @@ func buildDomainMessage(msg *protogen.Message, parentName string, opts *Options,
 	name := irMessageName(msg, parentName)
 
 	dm := &DomainMessage{
-		Name:              name,
-		FullName:          string(msg.Desc.FullName()),
-		Comment:           cleanComment(string(msg.Comments.Leading)),
-		ProtoMsg:          msg,
-		PostgresTableName: resolvePostgresTableName(msg, extractTableMeta(msg)),
+		Name:                name,
+		FullName:            string(msg.Desc.FullName()),
+		Comment:             cleanComment(string(msg.Comments.Leading)),
+		ProtoMsg:            msg,
+		PostgresTableName:   resolvePostgresTableName(msg, extractTableMeta(msg)),
+		ValidateCELMessages: extractMessageCELMessages(msg),
 	}
 
 	dm.ProtoGoIdent = msg.GoIdent
@@ -497,6 +498,8 @@ func buildDomainOneof(msg *protogen.Message, oneof *protogen.Oneof, msgIRName st
 		Name:        msgIRName + oneofPascal,
 		FieldName:   string(oneof.Desc.Name()),
 		ProtoGoName: oneof.GoName,
+		Required:    extractOneofRequired(oneof),
+		Comment:     cleanComment(string(oneof.Comments.Leading)),
 	}
 
 	for _, field := range oneof.Fields {
@@ -510,6 +513,7 @@ func buildDomainOneof(msg *protogen.Message, oneof *protogen.Oneof, msgIRName st
 			ProtoGoName:  field.GoName,
 			NameOverride: fieldNameOverride(field),
 			ColumnMeta:   extractColumnMeta(field),
+			Comment:      cleanFieldComment(field),
 			ProtoField:   field,
 		}
 
