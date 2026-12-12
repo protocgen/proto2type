@@ -73,6 +73,12 @@ func (c DorisColumnDescriptor) CanonicalIcebergSpecType() string {
 		rawInner := rawDT[len("ARRAY<") : len(rawDT)-1]
 		return "LIST<" + (DorisColumnDescriptor{DorisType: rawInner}).CanonicalIcebergSpecType() + ">"
 	}
+	if strings.HasPrefix(dt, "MAP<") && strings.HasSuffix(dt, ">") {
+		rawInner := rawDT[len("MAP<") : len(rawDT)-1]
+		if k, v, ok := splitIcebergTopLevelComma(rawInner); ok {
+			return "MAP<" + (DorisColumnDescriptor{DorisType: k}).CanonicalIcebergSpecType() + ", " + (DorisColumnDescriptor{DorisType: v}).CanonicalIcebergSpecType() + ">"
+		}
+	}
 	if strings.HasPrefix(dt, "STRUCT<") && strings.HasSuffix(dt, ">") {
 		rawInner := rawDT[len("STRUCT<") : len(rawDT)-1]
 		if converted, ok := convertDorisStructFields(rawInner, func(ft string) string {
@@ -87,33 +93,38 @@ func (c DorisColumnDescriptor) CanonicalIcebergSpecType() string {
 // DorisTableDescriptor describes an Apache Doris and Apache Iceberg table
 // generated from a protobuf message annotated with table_meta.
 type DorisTableDescriptor struct {
-	TableName            string
-	MessageName          string
-	DatabaseScope        string
-	SyncTier             string
-	UniqueKeyColumns     []string
-	PartitionByColumns   []string
-	ColocateGroup        string
-	SequenceCol          string
-	SequenceColumn       string
-	InvertedIndexColumns []string
-	NgramBfColumns       []string
-	BloomFilterColumns   []string
-	DistributedByColumn  string
-	DistributionColumns  []string
-	DuplicateKeyColumns  []string
-	FileCacheTTLSeconds  int32
-	EmbeddingDimension   int32
-	StorageVaultName     string
-	IcebergCatalog       string
-	IcebergPartitionSpec string
-	WriterService        string
-	ReaderServices       []string
-	Buckets              int
-	AutoBuckets          bool
-	EnableMoW            bool
-	Indexes              []DorisIndexDescriptor
-	Columns              []DorisColumnDescriptor
+	TableName                string
+	MessageName              string
+	DatabaseScope            string
+	DatabaseName             string
+	SyncTier                 string
+	UniqueKeyColumns         []string
+	PartitionByColumns       []string
+	ColocateGroup            string
+	SequenceCol              string
+	SequenceColumn           string
+	InvertedIndexColumns     []string
+	NgramBfColumns           []string
+	BloomFilterColumns       []string
+	DistributedByColumn      string
+	DistributionColumns      []string
+	DuplicateKeyColumns      []string
+	FileCacheTTLSeconds      int32
+	EmbeddingDimension       int32
+	StorageVaultName         string
+	IcebergCatalog           string
+	IcebergPartitionSpec     string
+	WriterService            string
+	ReaderServices           []string
+	Buckets                  int
+	AutoBuckets              bool
+	DynamicPartitionTimeUnit string
+	DynamicPartitionStart    int32
+	DynamicPartitionEnd      int32
+	DynamicPartitionPrefix   string
+	EnableMoW                bool
+	Indexes                  []DorisIndexDescriptor
+	Columns                  []DorisColumnDescriptor
 }
 
 func isDorisArrayStructType(t string) bool {
@@ -502,6 +513,22 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 	if !isValidSQLIdentifier(t.TableName) || !isValidDatabaseScope(t.DatabaseScope) || !isValidSyncTier(t.SyncTier) {
 		return false
 	}
+	dbName := strings.TrimSpace(t.DatabaseName)
+	if t.DatabaseScope == "GLOBAL_PLATFORM" && dbName == "" {
+		return false
+	}
+	if dbName != "" && !isValidSQLIdentifier(dbName) {
+		return false
+	}
+	if t.Buckets < 0 {
+		return false
+	}
+	if !isValidDynamicPartitionTimeUnit(t.DynamicPartitionTimeUnit) {
+		return false
+	}
+	if prefix := strings.TrimSpace(t.DynamicPartitionPrefix); prefix != "" && !isValidSQLIdentifier(prefix) {
+		return false
+	}
 	if t.ColocateGroup != "" && !isValidSQLIdentifier(t.ColocateGroup) {
 		return false
 	}
@@ -778,6 +805,11 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
 			bucketStr = "8"
 		}
+	case "GLOBAL_PLATFORM":
+		fullTableName = "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
+			bucketStr = "AUTO"
+		}
 	default:
 		fullTableName = "internal.tenant_" + slug + "." + t.TableName
 	}
@@ -848,6 +880,10 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	}
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
+	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
+	if dynUnit != "" && len(partCols) != 1 {
+		return ""
+	}
 
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -888,7 +924,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	}
 	if len(partCols) > 0 {
 		partKind := "LIST"
-		if strings.HasPrefix(colTypes[partCols[0]], "DATE") {
+		if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" {
 			partKind = "RANGE"
 		}
 		b.WriteString("PARTITION BY ")
@@ -940,11 +976,36 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	if len(bloomCols) > 0 {
 		props = append(props, fmt.Sprintf(`    "bloom_filter_columns" = %q`, strings.Join(bloomCols, ", ")))
 	}
+	props = appendDorisDynamicPartitionProperties(props, t, bucketStr)
 
 	b.WriteString("PROPERTIES (\n")
 	b.WriteString(strings.Join(props, ",\n"))
 	b.WriteString("\n);")
 	return b.String()
+}
+
+// appendDorisDynamicPartitionProperties appends dynamic_partition.* table properties
+// when t.DynamicPartitionTimeUnit is non-empty.
+func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescriptor, bucketStr string) []string {
+	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
+	if dynUnit == "" {
+		return props
+	}
+	dynPrefix := strings.TrimSpace(t.DynamicPartitionPrefix)
+	if dynPrefix == "" {
+		dynPrefix = "p"
+	}
+	props = append(props,
+		`    "dynamic_partition.enable" = "true"`,
+		fmt.Sprintf(`    "dynamic_partition.time_unit" = %q`, dynUnit),
+		fmt.Sprintf(`    "dynamic_partition.start" = "%d"`, t.DynamicPartitionStart),
+		fmt.Sprintf(`    "dynamic_partition.end" = "%d"`, t.DynamicPartitionEnd),
+		fmt.Sprintf(`    "dynamic_partition.prefix" = %q`, dynPrefix),
+	)
+	if bucketStr != "" && bucketStr != "AUTO" {
+		props = append(props, fmt.Sprintf(`    "dynamic_partition.buckets" = %q`, bucketStr))
+	}
+	return props
 }
 
 // BuildStarRocksCreateTableSQL renders a deterministic StarRocks 4.x
@@ -1045,6 +1106,11 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
 			bucketStr = "8"
 		}
+	case "GLOBAL_PLATFORM":
+		fullTableName = "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
+			bucketStr = ""
+		}
 	default:
 		fullTableName = "internal.tenant_" + slug + "." + t.TableName
 	}
@@ -1114,6 +1180,10 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	}
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
+	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
+	if dynUnit != "" && len(partCols) != 1 {
+		return ""
+	}
 
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -1163,7 +1233,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	}
 	if len(partCols) > 0 {
 		partKind := "LIST"
-		if strings.HasPrefix(colTypes[partCols[0]], "DATE") {
+		if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" {
 			partKind = "RANGE"
 		}
 		b.WriteString("PARTITION BY ")
@@ -1215,6 +1285,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	if len(bloomCols) > 0 {
 		props = append(props, fmt.Sprintf(`    "bloom_filter_columns" = %q`, strings.Join(bloomCols, ", ")))
 	}
+	props = appendDorisDynamicPartitionProperties(props, t, bucketStr)
 
 	b.WriteString("PROPERTIES (\n")
 	b.WriteString(strings.Join(props, ",\n"))
@@ -1276,6 +1347,8 @@ func (t DorisTableDescriptor) BuildIcebergCreateTableSQL(tenantSlug string) stri
 		fullTableName = catalog + ".telemetry." + t.TableName
 	case "GLOBAL_TERMINOLOGY_RAG":
 		fullTableName = catalog + ".terminology_rag." + t.TableName
+	case "GLOBAL_PLATFORM":
+		fullTableName = catalog + "." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
 	default:
 		fullTableName = catalog + ".tenant_" + slug + "." + t.TableName
 	}

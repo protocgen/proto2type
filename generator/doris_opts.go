@@ -80,32 +80,38 @@ type ForeignKeyIR struct {
 // metadata extracted from either (proto2type.message).table (extension 1307)
 // or legacy table_meta (extension 50201).
 type DorisTableMetaIR struct {
-	TableName            string
-	DatabaseScope        string
-	SyncTier             string
-	UniqueKeyColumns     []string
-	PartitionByColumns   []string
-	ColocateGroup        string
-	SequenceCol          string
-	InvertedIndexColumns []string
-	NgramBfColumns       []string
-	BloomFilterColumns   []string
-	DistributedByColumn  string
-	DuplicateKeyColumns  []string
-	FileCacheTTLSeconds  int32
-	StorageVaultName     string
-	IcebergCatalog       string
-	EmbeddingDimension   int32
-	WriterService        string
-	ReaderServices       []string
-	PrimaryKeyFields     []string
-	Indexes              []IndexDefIR
-	Checks               []CheckDefIR
-	IsSingleton          bool
-	ForeignKeys          []ForeignKeyDefIR
-	SingletonCheckName   string
-	SingletonCheckExpr   string
-	FromLegacyDorisExt   bool
+	TableName                string
+	DatabaseScope            string
+	SyncTier                 string
+	UniqueKeyColumns         []string
+	PartitionByColumns       []string
+	ColocateGroup            string
+	SequenceCol              string
+	InvertedIndexColumns     []string
+	NgramBfColumns           []string
+	BloomFilterColumns       []string
+	DistributedByColumn      string
+	DuplicateKeyColumns      []string
+	FileCacheTTLSeconds      int32
+	StorageVaultName         string
+	IcebergCatalog           string
+	EmbeddingDimension       int32
+	WriterService            string
+	ReaderServices           []string
+	PrimaryKeyFields         []string
+	Indexes                  []IndexDefIR
+	Checks                   []CheckDefIR
+	IsSingleton              bool
+	ForeignKeys              []ForeignKeyDefIR
+	SingletonCheckName       string
+	SingletonCheckExpr       string
+	DatabaseName             string
+	Buckets                  int32
+	DynamicPartitionTimeUnit string
+	DynamicPartitionStart    int32
+	DynamicPartitionEnd      int32
+	DynamicPartitionPrefix   string
+	FromLegacyDorisExt       bool
 }
 
 // isEmpty reports whether m is nil or has all zero-valued fields.
@@ -137,7 +143,13 @@ func (m *DorisTableMetaIR) isEmpty() bool {
 		!m.IsSingleton &&
 		len(m.ForeignKeys) == 0 &&
 		m.SingletonCheckName == "" &&
-		m.SingletonCheckExpr == ""
+		m.SingletonCheckExpr == "" &&
+		m.DatabaseName == "" &&
+		m.Buckets == 0 &&
+		m.DynamicPartitionTimeUnit == "" &&
+		m.DynamicPartitionStart == 0 &&
+		m.DynamicPartitionEnd == 0 &&
+		m.DynamicPartitionPrefix == ""
 }
 
 // hasDorisSpecificFields reports whether m has any Doris, StarRocks, or Iceberg
@@ -161,7 +173,13 @@ func (m *DorisTableMetaIR) hasDorisSpecificFields() bool {
 		m.FileCacheTTLSeconds != 0 ||
 		m.StorageVaultName != "" ||
 		m.IcebergCatalog != "" ||
-		m.EmbeddingDimension != 0
+		m.EmbeddingDimension != 0 ||
+		m.DatabaseName != "" ||
+		m.Buckets != 0 ||
+		m.DynamicPartitionTimeUnit != "" ||
+		m.DynamicPartitionStart != 0 ||
+		m.DynamicPartitionEnd != 0 ||
+		m.DynamicPartitionPrefix != ""
 }
 
 // DorisColumnMetaIR holds Apache Doris 4.x, Apache Iceberg, and PostgreSQL column-level
@@ -258,7 +276,7 @@ func (m *DorisColumnMetaIR) isAllEmpty() bool {
 }
 
 // normalizeDatabaseScope normalizes raw scope strings or enum names to canonical
-// short scope names ("TENANT", "GLOBAL_TERMINOLOGY", "GLOBAL_TERMINOLOGY_RAG", "GLOBAL_TELEMETRY").
+// short scope names ("TENANT", "GLOBAL_TERMINOLOGY", "GLOBAL_TERMINOLOGY_RAG", "GLOBAL_TELEMETRY", "GLOBAL_PLATFORM").
 func normalizeDatabaseScope(scope string) string {
 	s := strings.TrimSpace(strings.ToUpper(scope))
 	s = strings.TrimPrefix(s, "LAKEHOUSE_DATABASE_SCOPE_")
@@ -281,6 +299,8 @@ func databaseScopeFromEnumNumber(n uint64) string {
 		return "GLOBAL_TERMINOLOGY_RAG"
 	case 4:
 		return "GLOBAL_TELEMETRY"
+	case 5:
+		return "GLOBAL_PLATFORM"
 	default:
 		return fmt.Sprintf("INVALID_DATABASE_SCOPE_%d", n)
 	}
@@ -320,7 +340,17 @@ func syncTierFromEnumNumber(n uint64) string {
 // isValidDatabaseScope reports whether scope is a recognized lakehouse database scope.
 func isValidDatabaseScope(scope string) bool {
 	switch scope {
-	case "", "TENANT", "GLOBAL_TERMINOLOGY", "GLOBAL_TERMINOLOGY_RAG", "GLOBAL_TELEMETRY":
+	case "", "TENANT", "GLOBAL_TERMINOLOGY", "GLOBAL_TERMINOLOGY_RAG", "GLOBAL_TELEMETRY", "GLOBAL_PLATFORM":
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidDynamicPartitionTimeUnit reports whether u is empty or a supported Doris dynamic_partition.time_unit.
+func isValidDynamicPartitionTimeUnit(u string) bool {
+	switch strings.ToUpper(strings.TrimSpace(u)) {
+	case "", "HOUR", "DAY", "WEEK", "MONTH", "YEAR":
 		return true
 	default:
 		return false
@@ -698,6 +728,24 @@ func mergeTableMeta(dst, src *DorisTableMetaIR) {
 	if dst.SingletonCheckExpr == "" && src.SingletonCheckExpr != "" {
 		dst.SingletonCheckExpr = src.SingletonCheckExpr
 	}
+	if dst.DatabaseName == "" && src.DatabaseName != "" {
+		dst.DatabaseName = src.DatabaseName
+	}
+	if dst.Buckets == 0 && src.Buckets != 0 {
+		dst.Buckets = src.Buckets
+	}
+	if dst.DynamicPartitionTimeUnit == "" && src.DynamicPartitionTimeUnit != "" {
+		dst.DynamicPartitionTimeUnit = src.DynamicPartitionTimeUnit
+	}
+	if dst.DynamicPartitionStart == 0 && src.DynamicPartitionStart != 0 {
+		dst.DynamicPartitionStart = src.DynamicPartitionStart
+	}
+	if dst.DynamicPartitionEnd == 0 && src.DynamicPartitionEnd != 0 {
+		dst.DynamicPartitionEnd = src.DynamicPartitionEnd
+	}
+	if dst.DynamicPartitionPrefix == "" && src.DynamicPartitionPrefix != "" {
+		dst.DynamicPartitionPrefix = src.DynamicPartitionPrefix
+	}
 	for _, fk := range src.ForeignKeys {
 		exists := false
 		for _, existing := range dst.ForeignKeys {
@@ -815,31 +863,37 @@ func extractDorisTableMeta(msg *protogen.Message) *DorisTableMetaIR {
 			}
 		}
 		out := &DorisTableMetaIR{
-			TableName:            t.GetTableName(),
-			DatabaseScope:        normalizeDatabaseScope(t.GetDatabaseScope()),
-			SyncTier:             normalizeSyncTier(t.GetSyncTier()),
-			UniqueKeyColumns:     mergeUniqueStrings(nil, t.GetUniqueKeyColumns()),
-			PartitionByColumns:   mergeUniqueStrings(nil, t.GetPartitionByColumns()),
-			ColocateGroup:        t.GetColocateGroup(),
-			SequenceCol:          t.GetSequenceCol(),
-			InvertedIndexColumns: mergeUniqueStrings(nil, t.GetInvertedIndexColumns()),
-			NgramBfColumns:       mergeUniqueStrings(nil, t.GetNgramBfColumns()),
-			BloomFilterColumns:   mergeUniqueStrings(nil, t.GetBloomFilterColumns()),
-			DistributedByColumn:  t.GetDistributedByColumn(),
-			DuplicateKeyColumns:  mergeUniqueStrings(nil, t.GetDuplicateKeyColumns()),
-			FileCacheTTLSeconds:  t.GetFileCacheTtlSeconds(),
-			StorageVaultName:     t.GetStorageVaultName(),
-			IcebergCatalog:       t.GetIcebergCatalog(),
-			EmbeddingDimension:   t.GetEmbeddingDimension(),
-			WriterService:        strings.TrimSpace(t.GetWriterService()),
-			ReaderServices:       mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetReaderServices())),
-			PrimaryKeyFields:     mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetPrimaryKeyFields())),
-			Indexes:              indexes,
-			Checks:               checks,
-			IsSingleton:          t.GetIsSingleton(),
-			ForeignKeys:          fks,
-			SingletonCheckName:   strings.TrimSpace(t.GetSingletonCheckName()),
-			SingletonCheckExpr:   strings.TrimSpace(t.GetSingletonCheckExpr()),
+			TableName:                t.GetTableName(),
+			DatabaseScope:            normalizeDatabaseScope(t.GetDatabaseScope()),
+			SyncTier:                 normalizeSyncTier(t.GetSyncTier()),
+			UniqueKeyColumns:         mergeUniqueStrings(nil, t.GetUniqueKeyColumns()),
+			PartitionByColumns:       mergeUniqueStrings(nil, t.GetPartitionByColumns()),
+			ColocateGroup:            t.GetColocateGroup(),
+			SequenceCol:              t.GetSequenceCol(),
+			InvertedIndexColumns:     mergeUniqueStrings(nil, t.GetInvertedIndexColumns()),
+			NgramBfColumns:           mergeUniqueStrings(nil, t.GetNgramBfColumns()),
+			BloomFilterColumns:       mergeUniqueStrings(nil, t.GetBloomFilterColumns()),
+			DistributedByColumn:      t.GetDistributedByColumn(),
+			DuplicateKeyColumns:      mergeUniqueStrings(nil, t.GetDuplicateKeyColumns()),
+			FileCacheTTLSeconds:      t.GetFileCacheTtlSeconds(),
+			StorageVaultName:         t.GetStorageVaultName(),
+			IcebergCatalog:           t.GetIcebergCatalog(),
+			EmbeddingDimension:       t.GetEmbeddingDimension(),
+			WriterService:            strings.TrimSpace(t.GetWriterService()),
+			ReaderServices:           mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetReaderServices())),
+			PrimaryKeyFields:         mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetPrimaryKeyFields())),
+			Indexes:                  indexes,
+			Checks:                   checks,
+			IsSingleton:              t.GetIsSingleton(),
+			ForeignKeys:              fks,
+			SingletonCheckName:       strings.TrimSpace(t.GetSingletonCheckName()),
+			SingletonCheckExpr:       strings.TrimSpace(t.GetSingletonCheckExpr()),
+			DatabaseName:             strings.TrimSpace(t.GetDatabaseName()),
+			Buckets:                  t.GetBuckets(),
+			DynamicPartitionTimeUnit: strings.TrimSpace(t.GetDynamicPartitionTimeUnit()),
+			DynamicPartitionStart:    t.GetDynamicPartitionStart(),
+			DynamicPartitionEnd:      t.GetDynamicPartitionEnd(),
+			DynamicPartitionPrefix:   strings.TrimSpace(t.GetDynamicPartitionPrefix()),
 		}
 		if !out.isEmpty() {
 			typedOut = out
@@ -1264,6 +1318,20 @@ func parseForeignKeyBytes(b []byte) *ForeignKeyIR {
 	return fk
 }
 
+// decodeVarintInt32 decodes a proto3 varint-encoded int32 (including two's complement negatives).
+func decodeVarintInt32(v uint64) (int32, bool) {
+	if v <= math.MaxInt32 {
+		return int32(v), true
+	}
+	if negMag := ^v + 1; negMag <= math.MaxInt32 {
+		return -int32(negMag), true // #nosec G115 -- bounded by negMag <= math.MaxInt32
+	}
+	if ^v+1 == 1<<31 {
+		return math.MinInt32, true
+	}
+	return 0, false
+}
+
 // parseTableMetaBytesWithVault decodes a serialized TableMeta / TableOptions message into dst.
 // When includeVaultAndCatalog is false (legacy extension 50201), fields 14 and 15
 // decode writer_service and reader_services (from candela.types.TableMeta), whereas
@@ -1390,12 +1458,8 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 		case 13: // int32 file_cache_ttl_seconds = 13
 			if typ == protowire.VarintType {
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
-					if v <= math.MaxInt32 {
-						dst.FileCacheTTLSeconds = int32(v)
-					} else if negMag := ^v + 1; negMag <= math.MaxInt32 {
-						dst.FileCacheTTLSeconds = -int32(negMag) // #nosec G115 -- bounded by negMag <= math.MaxInt32
-					} else if ^v+1 == 1<<31 {
-						dst.FileCacheTTLSeconds = math.MinInt32
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.FileCacheTTLSeconds = val
 					}
 					b = b[m:]
 					continue
@@ -1425,15 +1489,23 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 17: // string writer_service = 17 (TableOptions 1307)
+		case 17: // string writer_service = 17 (1307) OR int32 buckets = 17 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.WriterService = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.Buckets = val
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 18: // repeated string reader_services = 18 (TableOptions 1307)
+		case 18: // repeated string reader_services = 18 (1307) OR string dynamic_partition_time_unit = 18 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if s := strings.TrimSpace(string(v)); s != "" {
@@ -1442,8 +1514,14 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DynamicPartitionTimeUnit = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
 			}
-		case 19: // repeated string primary_key_fields = 19 (TableOptions 1307)
+		case 19: // repeated string primary_key_fields = 19 (1307) OR int32 dynamic_partition_start = 19 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if s := strings.TrimSpace(string(v)); s != "" {
@@ -1452,8 +1530,16 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionStart = val
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 20: // repeated IndexDef indexes = 20 (TableOptions 1307)
+		case 20: // repeated IndexDef indexes = 20 (1307) OR int32 dynamic_partition_end = 20 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if idx := parseIndexDefBytes(v); len(idx.Columns) > 0 || len(idx.Expressions) > 0 || len(idx.Parts) > 0 || idx.Name != "" || idx.Unique || idx.Where != "" {
@@ -1462,13 +1548,27 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionEnd = val
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 21: // repeated CheckDef checks = 21 (TableOptions 1307)
+		case 21: // repeated CheckDef checks = 21 (1307) OR string dynamic_partition_prefix = 21 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if chk := parseCheckDefBytes(v); chk.Name != "" || chk.Expr != "" {
 						dst.Checks = append(dst.Checks, chk)
 					}
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DynamicPartitionPrefix = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}
@@ -1507,16 +1607,72 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 16: // int32 embedding_dimension = 16
+		case 16: // int32 embedding_dimension = 16 (1307) OR string database_name = 16 (50201)
 			if typ == protowire.VarintType {
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
-					if v <= math.MaxInt32 {
-						dst.EmbeddingDimension = int32(v)
-					} else if negMag := ^v + 1; negMag <= math.MaxInt32 {
-						dst.EmbeddingDimension = -int32(negMag) // #nosec G115 -- bounded by negMag <= math.MaxInt32
-					} else if ^v+1 == 1<<31 {
-						dst.EmbeddingDimension = math.MinInt32
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.EmbeddingDimension = val
 					}
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DatabaseName = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 26: // string database_name = 26 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DatabaseName = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 27: // int32 buckets = 27 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.Buckets = val
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 28: // string dynamic_partition_time_unit = 28 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DynamicPartitionTimeUnit = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 29: // int32 dynamic_partition_start = 29 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionStart = val
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 30: // int32 dynamic_partition_end = 30 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionEnd = val
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 31: // string dynamic_partition_prefix = 31 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.DynamicPartitionPrefix = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}

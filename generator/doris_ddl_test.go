@@ -7,8 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
+
+	proto2typepb "github.com/protocgen/proto2type/proto/proto2type"
 )
 
 // TestBuildStarRocksCreateTableSQL_RuntimeVsPluginParity verifies parity between plugin-side
@@ -96,33 +99,38 @@ func toRuntimeDesc(p genpkg.DorisTableDescriptor) DorisTableDescriptor {
 		}
 	}
 	return DorisTableDescriptor{
-		TableName:            p.TableName,
-		MessageName:          p.MessageName,
-		DatabaseScope:        p.DatabaseScope,
-		SyncTier:             p.SyncTier,
-		UniqueKeyColumns:     append([]string(nil), p.UniqueKeyColumns...),
-		PartitionByColumns:   append([]string(nil), p.PartitionByColumns...),
-		ColocateGroup:        p.ColocateGroup,
-		SequenceCol:          p.SequenceCol,
-		SequenceColumn:       p.SequenceColumn,
-		InvertedIndexColumns: append([]string(nil), p.InvertedIndexColumns...),
-		NgramBfColumns:       append([]string(nil), p.NgramBfColumns...),
-		BloomFilterColumns:   append([]string(nil), p.BloomFilterColumns...),
-		DistributedByColumn:  p.DistributedByColumn,
-		DistributionColumns:  append([]string(nil), p.DistributionColumns...),
-		DuplicateKeyColumns:  append([]string(nil), p.DuplicateKeyColumns...),
-		FileCacheTTLSeconds:  p.FileCacheTTLSeconds,
-		EmbeddingDimension:   p.EmbeddingDimension,
-		StorageVaultName:     p.StorageVaultName,
-		IcebergCatalog:       p.IcebergCatalog,
-		IcebergPartitionSpec: p.IcebergPartitionSpec,
-		WriterService:        p.WriterService,
-		ReaderServices:       append([]string(nil), p.ReaderServices...),
-		Buckets:              p.Buckets,
-		AutoBuckets:          p.AutoBuckets,
-		EnableMoW:            p.EnableMoW,
-		Indexes:              idxs,
-		Columns:              cols,
+		TableName:                p.TableName,
+		MessageName:              p.MessageName,
+		DatabaseScope:            p.DatabaseScope,
+		DatabaseName:             p.DatabaseName,
+		SyncTier:                 p.SyncTier,
+		UniqueKeyColumns:         append([]string(nil), p.UniqueKeyColumns...),
+		PartitionByColumns:       append([]string(nil), p.PartitionByColumns...),
+		ColocateGroup:            p.ColocateGroup,
+		SequenceCol:              p.SequenceCol,
+		SequenceColumn:           p.SequenceColumn,
+		InvertedIndexColumns:     append([]string(nil), p.InvertedIndexColumns...),
+		NgramBfColumns:           append([]string(nil), p.NgramBfColumns...),
+		BloomFilterColumns:       append([]string(nil), p.BloomFilterColumns...),
+		DistributedByColumn:      p.DistributedByColumn,
+		DistributionColumns:      append([]string(nil), p.DistributionColumns...),
+		DuplicateKeyColumns:      append([]string(nil), p.DuplicateKeyColumns...),
+		FileCacheTTLSeconds:      p.FileCacheTTLSeconds,
+		EmbeddingDimension:       p.EmbeddingDimension,
+		StorageVaultName:         p.StorageVaultName,
+		IcebergCatalog:           p.IcebergCatalog,
+		IcebergPartitionSpec:     p.IcebergPartitionSpec,
+		WriterService:            p.WriterService,
+		ReaderServices:           append([]string(nil), p.ReaderServices...),
+		Buckets:                  p.Buckets,
+		AutoBuckets:              p.AutoBuckets,
+		DynamicPartitionTimeUnit: p.DynamicPartitionTimeUnit,
+		DynamicPartitionStart:    p.DynamicPartitionStart,
+		DynamicPartitionEnd:      p.DynamicPartitionEnd,
+		DynamicPartitionPrefix:   p.DynamicPartitionPrefix,
+		EnableMoW:                p.EnableMoW,
+		Indexes:                  idxs,
+		Columns:                  cols,
 	}
 }
 
@@ -283,6 +291,46 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 				"PRIMARY KEY(tenant_id, id)",
 			},
 		},
+		{
+			name: "global_platform_daily_dynamic_partition_with_map_and_explicit_buckets",
+			desc: genpkg.DorisTableDescriptor{
+				TableName:                "llm_spans",
+				DatabaseScope:            "GLOBAL_PLATFORM",
+				DatabaseName:             "candela",
+				SyncTier:                 "INTERNAL_ONLY",
+				UniqueKeyColumns:         []string{"span_date", "trace_id", "span_id"},
+				PartitionByColumns:       []string{"span_date"},
+				InvertedIndexColumns:     []string{"model_name", "tenant_slug"},
+				DistributedByColumn:      "trace_id",
+				Buckets:                  3,
+				DynamicPartitionTimeUnit: "DAY",
+				DynamicPartitionStart:    -365,
+				DynamicPartitionEnd:      7,
+				DynamicPartitionPrefix:   "p",
+				Columns: []genpkg.DorisColumnDescriptor{
+					{ColumnName: "span_date", DorisType: "DATEV2", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+					{ColumnName: "trace_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+					{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+					{ColumnName: "tenant_slug", DorisType: "VARCHAR(64)", Nullable: false, InvertedIndex: true},
+					{ColumnName: "model_name", DorisType: "VARCHAR(128)", Nullable: false, InvertedIndex: true},
+					{ColumnName: "attributes", DorisType: "MAP<VARCHAR(64), VARCHAR(256)>", Nullable: false},
+				},
+			},
+			slug:    "",
+			buckets: 0,
+			wantInSR: []string{
+				"CREATE TABLE IF NOT EXISTS internal.candela.llm_spans (",
+				"attributes MAP<VARCHAR(64), VARCHAR(256)> NOT NULL",
+				"PARTITION BY RANGE(span_date) ()",
+				"DISTRIBUTED BY HASH(trace_id) BUCKETS 3",
+				"\"dynamic_partition.enable\" = \"true\"",
+				"\"dynamic_partition.time_unit\" = \"DAY\"",
+				"\"dynamic_partition.start\" = \"-365\"",
+				"\"dynamic_partition.end\" = \"7\"",
+				"\"dynamic_partition.prefix\" = \"p\"",
+				"\"dynamic_partition.buckets\" = \"3\"",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -332,6 +380,23 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 				if !reflect.DeepEqual(parsedRT[0].NgramBfColumns, tc.desc.NgramBfColumns) {
 					t.Errorf("parsedRT[0].NgramBfColumns = %v, want %v", parsedRT[0].NgramBfColumns, tc.desc.NgramBfColumns)
 				}
+				if parsedRT[0].DatabaseScope != tc.desc.DatabaseScope || parsedRT[0].DatabaseName != tc.desc.DatabaseName {
+					t.Errorf("parsedRT[0] scope/db = (%q, %q), want (%q, %q)", parsedRT[0].DatabaseScope, parsedRT[0].DatabaseName, tc.desc.DatabaseScope, tc.desc.DatabaseName)
+				}
+				if parsedRT[0].DynamicPartitionTimeUnit != tc.desc.DynamicPartitionTimeUnit ||
+					parsedRT[0].DynamicPartitionStart != tc.desc.DynamicPartitionStart ||
+					parsedRT[0].DynamicPartitionEnd != tc.desc.DynamicPartitionEnd ||
+					parsedRT[0].DynamicPartitionPrefix != tc.desc.DynamicPartitionPrefix {
+					t.Errorf("parsedRT[0] dynamic partition mismatch: got (%q,%d,%d,%q), want (%q,%d,%d,%q)",
+						parsedRT[0].DynamicPartitionTimeUnit, parsedRT[0].DynamicPartitionStart, parsedRT[0].DynamicPartitionEnd, parsedRT[0].DynamicPartitionPrefix,
+						tc.desc.DynamicPartitionTimeUnit, tc.desc.DynamicPartitionStart, tc.desc.DynamicPartitionEnd, tc.desc.DynamicPartitionPrefix)
+				}
+			}
+
+			pluginIceSQL := tc.desc.BuildIcebergCreateTableSQL(tc.slug)
+			rtIceSQL := rtDesc.BuildIcebergCreateTableSQL(tc.slug)
+			if pluginIceSQL != rtIceSQL {
+				t.Errorf("BuildIcebergCreateTableSQL mismatch:\n--- plugin ---\n%s\n--- runtime ---\n%s", pluginIceSQL, rtIceSQL)
 			}
 		})
 	}
@@ -381,5 +446,565 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 	testCmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := testCmd.CombinedOutput(); err != nil {
 		t.Fatalf("compiled runtime parity go test failed: %v\n%s", err, strings.TrimSpace(string(out)))
+	}
+}
+
+func buildCandelaLLMSpansWire50201MsgOpts() *descriptorpb.MessageOptions {
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendString(b, "llm_spans")
+	b = protowire.AppendTag(b, 2, protowire.VarintType)
+	b = protowire.AppendVarint(b, 5) // LAKEHOUSE_DATABASE_SCOPE_GLOBAL_PLATFORM
+	b = protowire.AppendTag(b, 3, protowire.VarintType)
+	b = protowire.AppendVarint(b, 4) // LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY
+	for _, uk := range []string{"span_date", "trace_id", "span_id"} {
+		b = protowire.AppendTag(b, 4, protowire.BytesType)
+		b = protowire.AppendString(b, uk)
+	}
+	b = protowire.AppendTag(b, 5, protowire.BytesType)
+	b = protowire.AppendString(b, "span_date")
+	b = protowire.AppendTag(b, 11, protowire.BytesType)
+	b = protowire.AppendString(b, "trace_id")
+	b = protowire.AppendTag(b, 16, protowire.BytesType)
+	b = protowire.AppendString(b, "candela") // database_name = 16
+	b = protowire.AppendTag(b, 17, protowire.VarintType)
+	b = protowire.AppendVarint(b, 3) // buckets = 17
+	b = protowire.AppendTag(b, 18, protowire.BytesType)
+	b = protowire.AppendString(b, "DAY") // dynamic_partition_time_unit = 18
+	negStart := int64(-365)
+	b = protowire.AppendTag(b, 19, protowire.VarintType)
+	b = protowire.AppendVarint(b, uint64(negStart)) // dynamic_partition_start = 19
+	b = protowire.AppendTag(b, 20, protowire.VarintType)
+	b = protowire.AppendVarint(b, 7) // dynamic_partition_end = 20
+	b = protowire.AppendTag(b, 21, protowire.BytesType)
+	b = protowire.AppendString(b, "p") // dynamic_partition_prefix = 21
+
+	mo := &descriptorpb.MessageOptions{}
+	mo.ProtoReflect().SetUnknown(buildWireExtension(legacyTableMetaExtensionNumber, b))
+	return mo
+}
+
+func buildCandelaLLMSpansNative1307MsgOpts() *descriptorpb.MessageOptions {
+	mo := &descriptorpb.MessageOptions{}
+	proto.SetExtension(mo, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+		Table: &proto2typepb.TableOptions{
+			TableName:                "llm_spans",
+			DatabaseScope:            "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_PLATFORM",
+			SyncTier:                 "LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY",
+			UniqueKeyColumns:         []string{"span_date", "trace_id", "span_id"},
+			PartitionByColumns:       []string{"span_date"},
+			DistributedByColumn:      "trace_id",
+			DatabaseName:             "candela",
+			Buckets:                  3,
+			DynamicPartitionTimeUnit: "DAY",
+			DynamicPartitionStart:    -365,
+			DynamicPartitionEnd:      7,
+			DynamicPartitionPrefix:   "p",
+		},
+	})
+	return mo
+}
+
+func buildCandelaLLMSpansFDP(useWire bool) *descriptorpb.FileDescriptorProto {
+	colOpts := func(c DorisColumnMetaIR) *descriptorpb.FieldOptions {
+		if useWire {
+			fo := &descriptorpb.FieldOptions{}
+			fo.ProtoReflect().SetUnknown(buildAzraColumnMetaWire(c))
+			return fo
+		}
+		fo := &descriptorpb.FieldOptions{}
+		col := &proto2typepb.ColumnOptions{
+			DorisType:      c.DorisType,
+			IcebergType:    c.IcebergType,
+			InvertedIndex:  c.InvertedIndex,
+			IsUniqueKey:    c.IsUniqueKey,
+			IsPartitionKey: c.IsPartitionKey,
+			ColumnName:     c.ColumnName,
+		}
+		if c.HasDefaultValue {
+			col.DefaultValue = proto.String(c.DefaultValue)
+		}
+		proto.SetExtension(fo, proto2typepb.E_Field, &proto2typepb.FieldOptions{Column: col})
+		return fo
+	}
+
+	var msgOpts *descriptorpb.MessageOptions
+	if useWire {
+		msgOpts = buildCandelaLLMSpansWire50201MsgOpts()
+	} else {
+		msgOpts = buildCandelaLLMSpansNative1307MsgOpts()
+	}
+
+	attrsMapEntry := &descriptorpb.DescriptorProto{
+		Name:    proto.String("AttributesEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("key")},
+			{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("value")},
+		},
+	}
+
+	return &descriptorpb.FileDescriptorProto{
+		Syntax:     proto.String("proto3"),
+		Name:       proto.String("llm_spans.proto"),
+		Package:    proto.String("candela.telemetry.v1"),
+		Dependency: []string{"google/type/date.proto", "google/protobuf/timestamp.proto"},
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("example.com/candela/telemetry/v1;telemetryv1"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name:       proto.String("LlmSpanRecord"),
+				Options:    msgOpts,
+				NestedType: []*descriptorpb.DescriptorProto{attrsMapEntry},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("started_date"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".google.type.Date"),
+						JsonName: proto.String("startedDate"),
+						Options: colOpts(DorisColumnMetaIR{
+							ColumnName:     "span_date",
+							DorisType:      "DATEV2",
+							IsUniqueKey:    true,
+							IsPartitionKey: true,
+						}),
+					},
+					{
+						Name:     proto.String("trace_id"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("traceId"),
+						Options: colOpts(DorisColumnMetaIR{
+							DorisType:   "VARCHAR(64)",
+							IsUniqueKey: true,
+						}),
+					},
+					{
+						Name:     proto.String("span_id"),
+						Number:   proto.Int32(3),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("spanId"),
+						Options: colOpts(DorisColumnMetaIR{
+							DorisType:   "VARCHAR(64)",
+							IsUniqueKey: true,
+						}),
+					},
+					{
+						Name:     proto.String("org_slug"),
+						Number:   proto.Int32(4),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("orgSlug"),
+						Options: colOpts(DorisColumnMetaIR{
+							ColumnName:    "tenant_slug",
+							DorisType:     "VARCHAR(64)",
+							InvertedIndex: true,
+						}),
+					},
+					{
+						Name:     proto.String("model_name"),
+						Number:   proto.Int32(5),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("modelName"),
+						Options: colOpts(DorisColumnMetaIR{
+							DorisType:     "VARCHAR(128)",
+							InvertedIndex: true,
+						}),
+					},
+					{
+						Name:     proto.String("attributes"),
+						Number:   proto.Int32(6),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".candela.telemetry.v1.LlmSpanRecord.AttributesEntry"),
+						JsonName: proto.String("attributes"),
+						Options: colOpts(DorisColumnMetaIR{
+							ColumnName: "span_attributes",
+							DorisType:  "MAP<VARCHAR(64), VARCHAR(256)>",
+						}),
+					},
+					{
+						Name:     proto.String("started_at"),
+						Number:   proto.Int32(7),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".google.protobuf.Timestamp"),
+						JsonName: proto.String("startedAt"),
+						Options: colOpts(DorisColumnMetaIR{
+							DorisType: "DATETIMEV2(6)",
+						}),
+					},
+				},
+			},
+		},
+	}
+}
+
+func googleDateAndTimestampFDPs() []*descriptorpb.FileDescriptorProto {
+	dateFDP := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("google/type/date.proto"),
+		Package: proto.String("google.type"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("google.golang.org/genproto/googleapis/type/date;date"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Date"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("year"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), JsonName: proto.String("year")},
+					{Name: proto.String("month"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), JsonName: proto.String("month")},
+					{Name: proto.String("day"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), JsonName: proto.String("day")},
+				},
+			},
+		},
+	}
+	tsFDP := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("google/protobuf/timestamp.proto"),
+		Package: proto.String("google.protobuf"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("google.golang.org/protobuf/types/known/timestamppb"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Timestamp"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("seconds"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), JsonName: proto.String("seconds")},
+					{Name: proto.String("nanos"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), JsonName: proto.String("nanos")},
+				},
+			},
+		},
+	}
+	return []*descriptorpb.FileDescriptorProto{dateFDP, tsFDP}
+}
+
+// TestGlobalPlatformDorisDDL_CandelaLLMSpans verifies end-to-end GLOBAL_PLATFORM + INTERNAL_ONLY
+// DDL, HCL, and Go code generation for candela.llm_spans across both wire extension 50201/50200
+// and native extension 1307, including daily dynamic partitioning, MAP<VARCHAR(64), VARCHAR(256)>,
+// UNIQUE KEY, explicit buckets: 3, column_name overrides, and inverted indexes.
+func TestGlobalPlatformDorisDDL_CandelaLLMSpans(t *testing.T) {
+	deps := googleDateAndTimestampFDPs()
+	var wireDorisSQL string
+	for _, tc := range []struct {
+		name    string
+		useWire bool
+	}{
+		{name: "wire_50201_50200", useWire: true},
+		{name: "native_1307", useWire: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fdp := buildCandelaLLMSpansFDP(tc.useWire)
+			fds := &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, deps...), fdp)}
+			gen := newPlugin(t, fds, []string{"llm_spans.proto"})
+			if err := NewRunner().GenerateFile(gen, gen.Files[len(deps)], &Options{Lang: "go", Backend: "doris", DorisMode: "all"}); err != nil {
+				t.Fatalf("GenerateFile failed: %v", err)
+			}
+
+			files := make(map[string]string)
+			for _, gf := range gen.Response().File {
+				files[filepath.Base(gf.GetName())] = gf.GetContent()
+			}
+
+			dorisSQL, ok := files["llm_spans_doris.sql"]
+			if !ok {
+				t.Fatalf("missing llm_spans_doris.sql; got %v", files)
+			}
+			if _, hasIceSQL := files["llm_spans_iceberg.sql"]; hasIceSQL {
+				t.Errorf("INTERNAL_ONLY table must not emit llm_spans_iceberg.sql")
+			}
+			if _, hasIceHCL := files["llm_spans_iceberg.hcl"]; hasIceHCL {
+				t.Errorf("INTERNAL_ONLY table must not emit llm_spans_iceberg.hcl")
+			}
+
+			if tc.useWire {
+				wireDorisSQL = dorisSQL
+			} else if wireDorisSQL != "" && dorisSQL != wireDorisSQL {
+				t.Errorf("native 1307 vs wire 50201 DDL mismatch:\n--- wire ---\n%s\n--- native ---\n%s", wireDorisSQL, dorisSQL)
+			}
+
+			wantSnippets := []string{
+				"CREATE TABLE IF NOT EXISTS internal.candela.llm_spans (",
+				"span_date DATEV2 NOT NULL,",
+				"trace_id VARCHAR(64) NOT NULL,",
+				"span_id VARCHAR(64) NOT NULL,",
+				"tenant_slug VARCHAR(64) NOT NULL,",
+				"model_name VARCHAR(128) NOT NULL,",
+				"span_attributes MAP<VARCHAR(64), VARCHAR(256)> NOT NULL,",
+				"started_at DATETIMEV2(6),",
+				"INDEX idx_llm_spans_tenant_slug (tenant_slug) USING INVERTED,",
+				"INDEX idx_llm_spans_model_name (model_name) USING INVERTED",
+				"UNIQUE KEY(span_date, trace_id, span_id)",
+				"PARTITION BY RANGE(span_date) ()",
+				"DISTRIBUTED BY HASH(trace_id) BUCKETS 3",
+				`"compression" = "zstd"`,
+				`"enable_unique_key_merge_on_write" = "true"`,
+				`"dynamic_partition.enable" = "true"`,
+				`"dynamic_partition.time_unit" = "DAY"`,
+				`"dynamic_partition.start" = "-365"`,
+				`"dynamic_partition.end" = "7"`,
+				`"dynamic_partition.prefix" = "p"`,
+				`"dynamic_partition.buckets" = "3"`,
+			}
+			for _, want := range wantSnippets {
+				if !strings.Contains(dorisSQL, want) {
+					t.Errorf("llm_spans_doris.sql missing %q:\n%s", want, dorisSQL)
+				}
+			}
+			for _, forbidden := range []string{"tenant_${TENANT_SLUG}", "VARIANT", "JSONB", "BUCKETS AUTO"} {
+				if strings.Contains(dorisSQL, forbidden) {
+					t.Errorf("llm_spans_doris.sql unexpectedly contains %q:\n%s", forbidden, dorisSQL)
+				}
+			}
+
+			dorisHCL := files["llm_spans_doris.hcl"]
+			for _, wantHCL := range []string{
+				"schema = schema.candela",
+				`type = map<varchar(64), varchar(256)>`,
+				"buckets = 3",
+				"partition_by_range {",
+				`"dynamic_partition.enable" = "true"`,
+				`"dynamic_partition.time_unit" = "DAY"`,
+				`"dynamic_partition.start" = "-365"`,
+				`"dynamic_partition.end" = "7"`,
+				`"dynamic_partition.prefix" = "p"`,
+				`"dynamic_partition.buckets" = "3"`,
+				`sync_tier = "INTERNAL_ONLY"`,
+			} {
+				if !strings.Contains(dorisHCL, wantHCL) {
+					t.Errorf("llm_spans_doris.hcl missing %q:\n%s", wantHCL, dorisHCL)
+				}
+			}
+
+			dorisGo := files["llm_spans_doris.type.go"]
+			for _, wantGo := range []string{
+				`DatabaseScope:            "GLOBAL_PLATFORM",`,
+				`DatabaseName:             "candela",`,
+				`Buckets:                  3,`,
+				`DynamicPartitionTimeUnit: "DAY",`,
+				`DynamicPartitionStart:    -365,`,
+				`DynamicPartitionEnd:      7,`,
+				`DynamicPartitionPrefix:   "p",`,
+				`Attributes  DorisMap[string, string]`,
+			} {
+				if !strings.Contains(dorisGo, wantGo) {
+					t.Errorf("llm_spans_doris.type.go missing %q", wantGo)
+				}
+			}
+			t.Logf("Generated %s Doris DDL:\n%s", tc.name, dorisSQL)
+		})
+	}
+}
+
+// TestGlobalPlatformDorisDDL_ValidationAndEdgeCases verifies GLOBAL_PLATFORM defaults,
+// Iceberg type mapping for MAP<VARCHAR(64), VARCHAR(256)>, multi-database isolation,
+// and validation rejections for malformed options.
+func TestGlobalPlatformDorisDDL_ValidationAndEdgeCases(t *testing.T) {
+	// 1. CanonicalIcebergSpecType maps MAP<VARCHAR(64), VARCHAR(256)> -> MAP<STRING, STRING> (never VARIANT/JSONB).
+	mapCol := DorisColumnDescriptor{ColumnName: "span_attributes", DorisType: "MAP<VARCHAR(64), VARCHAR(256)>"}
+	if got := mapCol.CanonicalIcebergSpecType(); got != "MAP<STRING, STRING>" {
+		t.Errorf("CanonicalIcebergSpecType = %q, want MAP<STRING, STRING>", got)
+	}
+	if got := dorisColumnIcebergDDLType("MAP<VARCHAR(64), VARCHAR(256)>", ""); got != "MAP<VARCHAR(64), VARCHAR(256)>" {
+		t.Errorf("dorisColumnIcebergDDLType = %q, want MAP<VARCHAR(64), VARCHAR(256)>", got)
+	}
+
+	// 2. GLOBAL_PLATFORM with Buckets == 0 defaults to BUCKETS AUTO (and omits dynamic_partition.buckets = "AUTO").
+	autoDesc := DorisTableDescriptor{
+		TableName:                "llm_spans",
+		DatabaseScope:            "GLOBAL_PLATFORM",
+		DatabaseName:             "candela",
+		SyncTier:                 "INTERNAL_ONLY",
+		UniqueKeyColumns:         []string{"span_date", "span_id"},
+		PartitionByColumns:       []string{"span_date"},
+		DistributedByColumn:      "span_id",
+		DynamicPartitionTimeUnit: "DAY",
+		DynamicPartitionStart:    -30,
+		DynamicPartitionEnd:      3,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "span_date", DorisType: "DATEV2", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+			{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+		},
+	}
+	autoSQL := autoDesc.BuildDorisCreateTableSQL("", 0)
+	if !strings.Contains(autoSQL, "DISTRIBUTED BY HASH(span_id) BUCKETS AUTO") {
+		t.Errorf("expected BUCKETS AUTO when Buckets==0 on GLOBAL_PLATFORM:\n%s", autoSQL)
+	}
+	if !strings.Contains(autoSQL, `"dynamic_partition.prefix" = "p"`) {
+		t.Errorf("expected default dynamic_partition.prefix = \"p\":\n%s", autoSQL)
+	}
+	if strings.Contains(autoSQL, `"dynamic_partition.buckets"`) {
+		t.Errorf("expected dynamic_partition.buckets to be omitted when BUCKETS AUTO:\n%s", autoSQL)
+	}
+
+	// 3. GLOBAL_PLATFORM non-INTERNAL_ONLY emits Iceberg DDL under <catalog>.<database_name>.<table>.
+	iceDesc := autoDesc
+	iceDesc.SyncTier = "WHOLE_TABLE"
+	iceDesc.IcebergCatalog = "azra_lake"
+	iceDesc.Buckets = 3
+	iceDesc.Columns = append(iceDesc.Columns, DorisColumnDescriptor{
+		ColumnName: "attributes", DorisType: "MAP<VARCHAR(64), VARCHAR(256)>", Nullable: false,
+	})
+	iceSQL := iceDesc.BuildIcebergCreateTableSQL("")
+	if !strings.Contains(iceSQL, "CREATE TABLE IF NOT EXISTS azra_lake.candela.llm_spans (") {
+		t.Errorf("expected Iceberg DDL targeting azra_lake.candela.llm_spans:\n%s", iceSQL)
+	}
+	if !strings.Contains(iceSQL, "attributes MAP<VARCHAR(64), VARCHAR(256)> NOT NULL") {
+		t.Errorf("expected Iceberg DDL to preserve MAP<VARCHAR(64), VARCHAR(256)>:\n%s", iceSQL)
+	}
+
+	// 4. Validation rejections.
+	badCases := []struct {
+		name string
+		mod  func(*DorisTableDescriptor)
+	}{
+		{"empty_database_name_on_global_platform", func(d *DorisTableDescriptor) { d.DatabaseName = "" }},
+		{"sql_injection_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "candela; DROP TABLE x" }},
+		{"negative_buckets", func(d *DorisTableDescriptor) { d.Buckets = -1 }},
+		{"invalid_dynamic_partition_time_unit", func(d *DorisTableDescriptor) { d.DynamicPartitionTimeUnit = "SECOND" }},
+		{"invalid_dynamic_partition_prefix", func(d *DorisTableDescriptor) { d.DynamicPartitionPrefix = `p"; DROP` }},
+		{"dynamic_partition_missing_partition_col", func(d *DorisTableDescriptor) {
+			d.PartitionByColumns = nil
+			d.Columns[0].IsPartitionKey = false
+		}},
+		{"dynamic_partition_col_not_in_unique_key", func(d *DorisTableDescriptor) {
+			d.UniqueKeyColumns = []string{"span_id"}
+			d.Columns[0].IsUniqueKey = false
+		}},
+	}
+	for _, bc := range badCases {
+		t.Run(bc.name, func(t *testing.T) {
+			d := autoDesc
+			d.Columns = append([]DorisColumnDescriptor(nil), autoDesc.Columns...)
+			bc.mod(&d)
+			if got := d.BuildDorisCreateTableSQL("", 0); got != "" {
+				t.Errorf("expected empty DDL for %s, got:\n%s", bc.name, got)
+			}
+		})
+	}
+
+	// 5. Two GLOBAL_PLATFORM tables sharing table_name in different database_names do not collide.
+	d1 := autoDesc
+	d1.DatabaseName = "candela"
+	d2 := autoDesc
+	d2.DatabaseName = "billing"
+	if dorisScopeTableIdentity(d1) == dorisScopeTableIdentity(d2) {
+		t.Errorf("expected distinct dorisScopeTableIdentity across different GLOBAL_PLATFORM database_names")
+	}
+	if dorisTableEvolutionIdentity(d1) == dorisTableEvolutionIdentity(d2) {
+		t.Errorf("expected distinct dorisTableEvolutionIdentity across different GLOBAL_PLATFORM database_names")
+	}
+}
+
+// TestDorisMap_GeneratedCodeCompilesAndRoundTrips verifies that generated _doris.type.go code
+// with DorisMap[string, string] compiles cleanly and round-trips Values/ScanRow/FromProto/ToProto.
+func TestDorisMap_GeneratedCodeCompilesAndRoundTrips(t *testing.T) {
+	deps := googleDateAndTimestampFDPs()
+	fdp := buildCandelaLLMSpansFDP(false)
+	fds := &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, deps...), fdp)}
+	gen := newPlugin(t, fds, []string{"llm_spans.proto"})
+	if err := NewRunner().GenerateFile(gen, gen.Files[len(deps)], &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err != nil {
+		t.Fatalf("GenerateFile failed: %v", err)
+	}
+
+	var dorisGo string
+	for _, gf := range gen.Response().File {
+		if filepath.Base(gf.GetName()) == "llm_spans_doris.type.go" {
+			dorisGo = gf.GetContent()
+			break
+		}
+	}
+	if dorisGo == "" {
+		t.Fatal("missing llm_spans_doris.type.go")
+	}
+	// Strip external proto package import and qualify references locally for compilation test.
+	dorisGo = strings.ReplaceAll(dorisGo, `telemetryv1 "example.com/candela/telemetry/v1"`, "")
+	dorisGo = strings.ReplaceAll(dorisGo, `"example.com/candela/telemetry/v1"`, "")
+	dorisGo = strings.ReplaceAll(dorisGo, "telemetryv1.", "")
+
+	tmpDir, err := os.MkdirTemp(".", "doris_map_compile_test_*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "llm_spans_doris.type.go"), []byte(dorisGo), 0o644); err != nil {
+		t.Fatalf("write generated go: %v", err)
+	}
+
+	mockProtoAndTest := `package telemetryv1
+
+import (
+	"reflect"
+	"testing"
+
+	"google.golang.org/genproto/googleapis/type/date"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type LlmSpanRecord struct {
+	StartedDate *date.Date
+	TraceId     string
+	SpanId      string
+	OrgSlug     string
+	ModelName   string
+	Attributes  map[string]string
+	StartedAt   *timestamppb.Timestamp
+}
+
+func (m *LlmSpanRecord) GetStartedDate() *date.Date          { if m == nil { return nil }; return m.StartedDate }
+func (m *LlmSpanRecord) GetTraceId() string                  { if m == nil { return "" }; return m.TraceId }
+func (m *LlmSpanRecord) GetSpanId() string                   { if m == nil { return "" }; return m.SpanId }
+func (m *LlmSpanRecord) GetOrgSlug() string                  { if m == nil { return "" }; return m.OrgSlug }
+func (m *LlmSpanRecord) GetModelName() string                { if m == nil { return "" }; return m.ModelName }
+func (m *LlmSpanRecord) GetAttributes() map[string]string    { if m == nil { return nil }; return m.Attributes }
+func (m *LlmSpanRecord) GetStartedAt() *timestamppb.Timestamp { if m == nil { return nil }; return m.StartedAt }
+
+func TestDorisMapRoundTrip(t *testing.T) {
+	in := &LlmSpanRecord{
+		StartedDate: &date.Date{Year: 2026, Month: 12, Day: 12},
+		TraceId:     "tr-1",
+		SpanId:      "sp-1",
+		OrgSlug:     "acme",
+		ModelName:   "gemini-2.5-pro",
+		Attributes:  map[string]string{"provider": "google", "env": "prod"},
+	}
+	vals := LlmSpanRecordProtoValues(in)
+	if len(vals) != 7 {
+		t.Fatalf("expected 7 values, got %d", len(vals))
+	}
+	// Simulate driver returning JSON string for MAP column.
+	dv, err := vals[5].(DorisMap[string, string]).Value()
+	if err != nil {
+		t.Fatalf("DorisMap.Value failed: %v", err)
+	}
+	vals[5] = dv
+
+	out, err := ScanLlmSpanRecordProto(NewDorisValueScanner(vals))
+	if err != nil {
+		t.Fatalf("ScanLlmSpanRecordProto failed: %v", err)
+	}
+	if !reflect.DeepEqual(out.Attributes, in.Attributes) {
+		t.Fatalf("Attributes mismatch: got %v, want %v", out.Attributes, in.Attributes)
+	}
+	if out.OrgSlug != in.OrgSlug || out.TraceId != in.TraceId || out.SpanId != in.SpanId {
+		t.Fatalf("scalar round-trip mismatch: got %+v", out)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "roundtrip_test.go"), []byte(mockProtoAndTest), 0o644); err != nil {
+		t.Fatalf("write roundtrip_test.go: %v", err)
+	}
+
+	testCmd := exec.Command("go", "test", "-v", "./"+filepath.Base(tmpDir))
+	testCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := testCmd.CombinedOutput(); err != nil {
+		t.Fatalf("compiled DorisMap roundtrip test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}
 }

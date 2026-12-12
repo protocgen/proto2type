@@ -61,6 +61,19 @@ message TableOptions {
   optional string singleton_check_name = 24;
   // Optional override for the singleton table CHECK constraint expression (default: (singleton = true)).
   optional string singleton_check_expr = 25;
+
+  // Physical database name for GLOBAL_PLATFORM-scoped tables (e.g. "candela").
+  string database_name = 26;
+  // Explicit Apache Doris / StarRocks hash bucket count (overrides AUTO when > 0).
+  int32 buckets = 27;
+  // Dynamic partition time unit (e.g. "DAY", "WEEK", "MONTH", "YEAR", "HOUR").
+  string dynamic_partition_time_unit = 28;
+  // Dynamic partition start offset relative to current time (e.g. -365).
+  int32 dynamic_partition_start = 29;
+  // Dynamic partition end offset relative to current time (e.g. 7).
+  int32 dynamic_partition_end = 30;
+  // Dynamic partition name prefix (e.g. "p").
+  string dynamic_partition_prefix = 31;
 }
 
 // IndexDef defines a single or composite relational index on a table.

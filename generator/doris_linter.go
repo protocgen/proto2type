@@ -232,6 +232,11 @@ func dorisScopeTableIdentity(t DorisTableDescriptor) string {
 	if scope == "" || scope == "UNSPECIFIED" {
 		scope = "TENANT"
 	}
+	if scope == "GLOBAL_PLATFORM" {
+		if db := strings.TrimSpace(t.DatabaseName); db != "" {
+			return scope + ":" + db + "\x00" + tableName
+		}
+	}
 	return scope + "\x00" + tableName
 }
 
@@ -263,6 +268,11 @@ func dorisTableEvolutionIdentity(t DorisTableDescriptor) string {
 	scope := strings.TrimSpace(t.DatabaseScope)
 	if scope == "" || scope == "UNSPECIFIED" {
 		scope = "TENANT"
+	}
+	if scope == "GLOBAL_PLATFORM" {
+		if db := strings.TrimSpace(t.DatabaseName); db != "" {
+			scope = scope + ":" + db
+		}
 	}
 	catalog := strings.TrimSpace(t.IcebergCatalog)
 	if catalog == "" {
@@ -1382,6 +1392,8 @@ func dorisQualifiedTableName(t DorisTableDescriptor, slug string) string {
 		return "internal.terminology_rag." + t.TableName
 	case "GLOBAL_TELEMETRY":
 		return "internal.telemetry." + t.TableName
+	case "GLOBAL_PLATFORM":
+		return "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
 	default:
 		return "internal.tenant_" + slug + "." + t.TableName
 	}
@@ -1399,6 +1411,8 @@ func icebergQualifiedTableName(t DorisTableDescriptor, slug string) string {
 		return catalog + ".telemetry." + t.TableName
 	case "GLOBAL_TERMINOLOGY_RAG":
 		return catalog + ".terminology_rag." + t.TableName
+	case "GLOBAL_PLATFORM":
+		return catalog + "." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
 	default:
 		return catalog + ".tenant_" + slug + "." + t.TableName
 	}
