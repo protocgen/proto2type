@@ -285,7 +285,7 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
-	if dynUnit != "" && len(partCols) != 1 {
+	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
 
@@ -501,7 +501,9 @@ func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDe
 	}
 	fmt.Fprintf(b, "    \"dynamic_partition.enable\" = %q\n", enableVal)
 	fmt.Fprintf(b, "    \"dynamic_partition.time_unit\" = %q\n", dynUnit)
-	fmt.Fprintf(b, "    \"dynamic_partition.start\" = \"%d\"\n", t.DynamicPartitionStart)
+	if t.DynamicPartitionStart < 0 {
+		fmt.Fprintf(b, "    \"dynamic_partition.start\" = \"%d\"\n", t.DynamicPartitionStart)
+	}
 	fmt.Fprintf(b, "    \"dynamic_partition.end\" = \"%d\"\n", t.DynamicPartitionEnd)
 	fmt.Fprintf(b, "    \"dynamic_partition.prefix\" = %q\n", dynPrefix)
 	trimmedBuckets := unquoteHCLString(bucketsExpr)
@@ -635,7 +637,7 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
-	if dynUnit != "" && len(partCols) != 1 {
+	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
 
@@ -1371,7 +1373,11 @@ func applyDorisAtlasSubBlock(
 			DefaultValue:   defVal,
 			Comment:        comment,
 		}
-		colDesc.IcebergType = colDesc.CanonicalIcebergSpecType()
+		if strings.HasPrefix(dorisType, "MAP<") {
+			colDesc.IcebergType = dorisColumnIcebergDDLType(dorisType, "")
+		} else {
+			colDesc.IcebergType = colDesc.CanonicalIcebergSpecType()
+		}
 		*colOrder = append(*colOrder, colName)
 		colMap[colName] = colDesc
 		return nil
@@ -1606,10 +1612,14 @@ func applyDorisAtlasSubBlock(
 			}
 		}
 		if hasDynEnable {
-			if strings.EqualFold(dynEnableRaw, "false") && desc.DynamicPartitionTimeUnit != "" {
-				desc.DynamicPartitionDisabled = true
+			if strings.EqualFold(dynEnableRaw, "false") {
+				if desc.DynamicPartitionTimeUnit != "" {
+					desc.DynamicPartitionDisabled = true
+				}
 			} else if strings.EqualFold(dynEnableRaw, "true") {
 				desc.DynamicPartitionDisabled = false
+			} else {
+				return fmt.Errorf("properties: invalid dynamic_partition.enable %q (expected \"true\" or \"false\")", dynEnableRaw)
 			}
 		}
 		return nil
@@ -2077,7 +2087,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
 	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
-	g.P("\tif dynUnit != \"\" && len(partCols) != 1 {")
+	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
 	g.P("\tseqCol := ", stringsTrimSpace, "(t.SequenceCol)")
@@ -2284,7 +2294,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.enable\\\" = %q\\n\", enableVal))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.time_unit\\\" = %q\\n\", dynUnit))")
-	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.start\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionStart))")
+	g.P("\tif t.DynamicPartitionStart < 0 {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.start\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionStart))")
+	g.P("\t}")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.end\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionEnd))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.prefix\\\" = %q\\n\", dynPrefix))")
 	g.P("\ttrimmedBuckets := unquoteHCLString(bucketsExpr)")
@@ -2406,7 +2418,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
 	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
-	g.P("\tif dynUnit != \"\" && len(partCols) != 1 {")
+	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
 	g.P("\tseqCol := ", stringsTrimSpace, "(t.SequenceCol)")
@@ -3133,7 +3145,11 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\tcomment = unquoteHCLString(rawComment)")
 	g.P("\t\t}")
 	g.P("\t\tcolDesc := DorisColumnDescriptor{ColumnName: colName, ProtoFieldName: colName, DorisType: dorisType, Nullable: nullable, DefaultValue: defVal, Comment: comment}")
-	g.P("\t\tcolDesc.IcebergType = colDesc.CanonicalIcebergSpecType()")
+	g.P("\t\tif ", stringsHasPrefix, "(dorisType, \"MAP<\") {")
+	g.P("\t\t\tcolDesc.IcebergType = dorisColumnIcebergDDLType(dorisType, \"\")")
+	g.P("\t\t} else {")
+	g.P("\t\t\tcolDesc.IcebergType = colDesc.CanonicalIcebergSpecType()")
+	g.P("\t\t}")
 	g.P("\t\t*colOrder = append(*colOrder, colName)")
 	g.P("\t\tcolMap[colName] = colDesc")
 	g.P("\t\treturn nil")
@@ -3366,10 +3382,14 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\tif hasDynEnable {")
-	g.P("\t\t\tif ", stringsEqualFold, "(dynEnableRaw, \"false\") && desc.DynamicPartitionTimeUnit != \"\" {")
-	g.P("\t\t\t\tdesc.DynamicPartitionDisabled = true")
+	g.P("\t\t\tif ", stringsEqualFold, "(dynEnableRaw, \"false\") {")
+	g.P("\t\t\t\tif desc.DynamicPartitionTimeUnit != \"\" {")
+	g.P("\t\t\t\t\tdesc.DynamicPartitionDisabled = true")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t} else if ", stringsEqualFold, "(dynEnableRaw, \"true\") {")
 	g.P("\t\t\t\tdesc.DynamicPartitionDisabled = false")
+	g.P("\t\t\t} else {")
+	g.P("\t\t\t\treturn ", fmtErrorf, "(\"properties: invalid dynamic_partition.enable %q (expected \\\"true\\\" or \\\"false\\\")\", dynEnableRaw)")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\treturn nil")

@@ -519,6 +519,14 @@ func isReservedGlobalPlatformDatabaseName(dbName string) bool {
 	return strings.HasPrefix(lower, "tenant_")
 }
 
+func isDorisDynamicPartitionColumnType(colType string) bool {
+	dt := strings.ToUpper(strings.TrimSpace(colType))
+	if dt == "DATE" || dt == "DATEV2" || dt == "DATETIME" || dt == "DATETIMEV2" {
+		return true
+	}
+	return (strings.HasPrefix(dt, "DATETIME(") || strings.HasPrefix(dt, "DATETIMEV2(")) && strings.HasSuffix(dt, ")")
+}
+
 // validateDescriptorIdentifiers verifies that all table, column, index, default value,
 // and type strings in t are safe for SQL DDL emission and that all referenced columns exist.
 func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
@@ -536,6 +544,9 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 		return false
 	}
 	if !isValidDynamicPartitionTimeUnit(t.DynamicPartitionTimeUnit) {
+		return false
+	}
+	if t.DynamicPartitionStart > 0 {
 		return false
 	}
 	if prefix := strings.TrimSpace(t.DynamicPartitionPrefix); prefix != "" && !isValidSQLIdentifier(prefix) {
@@ -818,7 +829,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 			bucketStr = "8"
 		}
 	case "GLOBAL_PLATFORM":
-		fullTableName = "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		fullTableName = "internal." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
 			bucketStr = "AUTO"
 		}
@@ -893,7 +904,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
-	if dynUnit != "" && len(partCols) != 1 {
+	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
 
@@ -1014,7 +1025,11 @@ func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescripto
 	props = append(props,
 		fmt.Sprintf(`    "dynamic_partition.enable" = %q`, enableVal),
 		fmt.Sprintf(`    "dynamic_partition.time_unit" = %q`, dynUnit),
-		fmt.Sprintf(`    "dynamic_partition.start" = "%d"`, t.DynamicPartitionStart),
+	)
+	if t.DynamicPartitionStart < 0 {
+		props = append(props, fmt.Sprintf(`    "dynamic_partition.start" = "%d"`, t.DynamicPartitionStart))
+	}
+	props = append(props,
 		fmt.Sprintf(`    "dynamic_partition.end" = "%d"`, t.DynamicPartitionEnd),
 		fmt.Sprintf(`    "dynamic_partition.prefix" = %q`, dynPrefix),
 	)
@@ -1123,7 +1138,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 			bucketStr = "8"
 		}
 	case "GLOBAL_PLATFORM":
-		fullTableName = "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		fullTableName = "internal." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 		if buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {
 			bucketStr = ""
 		}
@@ -1197,7 +1212,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 
 	partCols := effectiveDorisPhysicalPartitionCols(t)
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
-	if dynUnit != "" && len(partCols) != 1 {
+	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
 
@@ -1364,7 +1379,7 @@ func (t DorisTableDescriptor) BuildIcebergCreateTableSQL(tenantSlug string) stri
 	case "GLOBAL_TERMINOLOGY_RAG":
 		fullTableName = catalog + ".terminology_rag." + t.TableName
 	case "GLOBAL_PLATFORM":
-		fullTableName = catalog + "." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		fullTableName = catalog + "." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 	default:
 		fullTableName = catalog + ".tenant_" + slug + "." + t.TableName
 	}

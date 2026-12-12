@@ -922,4 +922,77 @@ func TestBuildDorisAlterTableSQL_DynamicPartitionChanges(t *testing.T) {
 		t.Fatalf("Doris enable dynamic_partition mismatch: got (%v, %v), want %v", stmts, err, wantEnabled)
 	}
 	_ = reEnabled
+
+	// 5. Enabling dynamic partitioning with DynamicPartitionStart == 0 omits dynamic_partition.start.
+	noDyn := base
+	noDyn.DynamicPartitionTimeUnit = ""
+	noDyn.DynamicPartitionStart = 0
+	noDyn.DynamicPartitionEnd = 0
+	addDynZeroStart := base
+	addDynZeroStart.DynamicPartitionStart = 0
+	wantAddZero := []string{`ALTER TABLE internal.candela.llm_spans SET ("dynamic_partition.enable" = "true", "dynamic_partition.time_unit" = "DAY", "dynamic_partition.end" = "3", "dynamic_partition.prefix" = "p");`}
+	if stmts, err := noDyn.BuildDorisAlterTableSQL(addDynZeroStart, ""); err != nil || !reflect.DeepEqual(stmts, wantAddZero) {
+		t.Fatalf("Doris enable dynamic_partition with start=0 mismatch: got (%v, %v), want %v", stmts, err, wantAddZero)
+	}
+	if stmts, err := noDyn.BuildStarRocksAlterTableSQL(addDynZeroStart, ""); err != nil || !reflect.DeepEqual(stmts, wantAddZero) {
+		t.Fatalf("StarRocks enable dynamic_partition with start=0 mismatch: got (%v, %v), want %v", stmts, err, wantAddZero)
+	}
+
+	// 6. Reject adding/changing dynamic partitioning when after has 0, >1, or non-DATE/DATETIME partition columns.
+	noPartBefore := base
+	noPartBefore.DynamicPartitionTimeUnit = ""
+	noPartBefore.DynamicPartitionStart = 0
+	noPartBefore.PartitionByColumns = nil
+	noPartBefore.Columns = []DorisColumnDescriptor{
+		{ColumnName: "span_date", DorisType: "DATEV2", Nullable: false, IsUniqueKey: true},
+		{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+	}
+	noPartAfter := noPartBefore
+	noPartAfter.DynamicPartitionTimeUnit = "DAY"
+	noPartAfter.DynamicPartitionEnd = 3
+	if _, err := noPartBefore.BuildDorisAlterTableSQL(noPartAfter, ""); err == nil {
+		t.Errorf("expected BuildDorisAlterTableSQL to reject dynamic partitioning with 0 partition columns")
+	}
+	if _, err := noPartBefore.BuildStarRocksAlterTableSQL(noPartAfter, ""); err == nil {
+		t.Errorf("expected BuildStarRocksAlterTableSQL to reject dynamic partitioning with 0 partition columns")
+	}
+
+	multiPartBefore := base
+	multiPartBefore.DynamicPartitionTimeUnit = ""
+	multiPartBefore.DynamicPartitionStart = 0
+	multiPartBefore.PartitionByColumns = []string{"span_date", "span_id"}
+	multiPartAfter := multiPartBefore
+	multiPartAfter.DynamicPartitionTimeUnit = "DAY"
+	if _, err := multiPartBefore.BuildDorisAlterTableSQL(multiPartAfter, ""); err == nil {
+		t.Errorf("expected BuildDorisAlterTableSQL to reject dynamic partitioning with 2 partition columns")
+	}
+	if _, err := multiPartBefore.BuildStarRocksAlterTableSQL(multiPartAfter, ""); err == nil {
+		t.Errorf("expected BuildStarRocksAlterTableSQL to reject dynamic partitioning with 2 partition columns")
+	}
+
+	varcharPartBefore := base
+	varcharPartBefore.DynamicPartitionTimeUnit = ""
+	varcharPartBefore.DynamicPartitionStart = 0
+	varcharPartBefore.Columns = []DorisColumnDescriptor{
+		{ColumnName: "span_date", DorisType: "VARCHAR(32)", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+		{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+	}
+	varcharPartAfter := varcharPartBefore
+	varcharPartAfter.DynamicPartitionTimeUnit = "DAY"
+	if _, err := varcharPartBefore.BuildDorisAlterTableSQL(varcharPartAfter, ""); err == nil {
+		t.Errorf("expected BuildDorisAlterTableSQL to reject dynamic partitioning on VARCHAR partition column")
+	}
+	if _, err := varcharPartBefore.BuildStarRocksAlterTableSQL(varcharPartAfter, ""); err == nil {
+		t.Errorf("expected BuildStarRocksAlterTableSQL to reject dynamic partitioning on VARCHAR partition column")
+	}
+
+	// 7. Reserved GLOBAL_PLATFORM database_name is backtick-quoted in ALTER SQL.
+	orderBefore := base
+	orderBefore.DatabaseName = "order"
+	orderAfter := endChanged
+	orderAfter.DatabaseName = "order"
+	wantOrder := []string{"ALTER TABLE internal.`order`.llm_spans SET (\"dynamic_partition.end\" = \"7\");"}
+	if stmts, err := orderBefore.BuildDorisAlterTableSQL(orderAfter, ""); err != nil || !reflect.DeepEqual(stmts, wantOrder) {
+		t.Fatalf("Doris reserved DB ALTER mismatch: got (%v, %v), want %v", stmts, err, wantOrder)
+	}
 }

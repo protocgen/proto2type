@@ -1189,6 +1189,75 @@ func TestDorisMapScanEdgeCasesAndRuntimeHelpers(t *testing.T) {
 	if !strings.Contains(parsedDisabled[0].BuildDorisAtlasHCL("", 0), ` + "`" + `"dynamic_partition.enable" = "false"` + "`" + `) {
 		t.Fatal("expected runtime BuildDorisAtlasHCL to preserve dynamic_partition.enable=false")
 	}
+
+	// 6. Duplicate map key rejection (both string keys and numeric keys).
+	if err := strMap.Scan([]byte(` + "`" + `{"k":"first","k":"second"}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[string, string].Scan to reject duplicate string keys")
+	}
+	if err := intMap.Scan([]byte(` + "`" + `{1:"first", 1:"second"}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[int32, string].Scan to reject duplicate numeric keys")
+	}
+	if err := intMap.Scan([]byte(` + "`" + `{"01":"first","1":"second"}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[int32, string].Scan to reject duplicate canonical int32 keys")
+	}
+
+	// 7. Boolean map values accept 0/1 (Doris 4.0 MySQL text protocol) as well as true/false.
+	var strBoolMap DorisMap[string, bool]
+	if err := strBoolMap.Scan([]byte(` + "`" + `{"k":1,"m":0}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[string, bool].Scan({\"k\":1,\"m\":0}) failed: %v", err)
+	}
+	if !reflect.DeepEqual(strBoolMap, DorisMap[string, bool]{"k": true, "m": false}) {
+		t.Fatalf("DorisMap[string, bool] numeric bool mismatch: got %v", strBoolMap)
+	}
+	if err := strBoolMap.Scan([]byte(` + "`" + `{"k":true,"m":false}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[string, bool].Scan({\"k\":true,\"m\":false}) failed: %v", err)
+	}
+	if !reflect.DeepEqual(strBoolMap, DorisMap[string, bool]{"k": true, "m": false}) {
+		t.Fatalf("DorisMap[string, bool] bool literal mismatch: got %v", strBoolMap)
+	}
+	if err := strBoolMap.Scan([]byte(` + "`" + `{"k":2}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[string, bool].Scan({\"k\":2}) to fail")
+	}
+
+	// 8. Control characters (e.g. \x01) in single-quoted Doris keys/values normalize to valid JSON.
+	if err := strMap.Scan([]byte("{'k':'a\x01b'}")); err != nil {
+		t.Fatalf("DorisMap[string, string].Scan single-quoted \\x01 value failed: %v", err)
+	}
+	if !reflect.DeepEqual(strMap, DorisMap[string, string]{"k": "a\x01b"}) {
+		t.Fatalf("DorisMap[string, string] \\x01 value mismatch: got %v", strMap)
+	}
+	if err := strMap.Scan([]byte("{'k\x01':'v'}")); err != nil {
+		t.Fatalf("DorisMap[string, string].Scan single-quoted \\x01 key failed: %v", err)
+	}
+	if !reflect.DeepEqual(strMap, DorisMap[string, string]{"k\x01": "v"}) {
+		t.Fatalf("DorisMap[string, string] \\x01 key mismatch: got %v", strMap)
+	}
+
+	// 9. Runtime DynamicPartitionStart == 0 omitted, > 0 rejected, invalid enable rejected, reserved DB backtick-quoted.
+	omittedStart := LlmSpanRecordDorisTable()
+	omittedStart.DynamicPartitionStart = 0
+	omittedSQL := omittedStart.BuildDorisCreateTableSQL("", 0)
+	if strings.Contains(omittedSQL, "dynamic_partition.start") {
+		t.Fatalf("expected runtime BuildDorisCreateTableSQL to omit dynamic_partition.start when 0:\n%s", omittedSQL)
+	}
+	omittedHCL := omittedStart.BuildDorisAtlasHCL("", 0)
+	if strings.Contains(omittedHCL, "dynamic_partition.start") {
+		t.Fatalf("expected runtime BuildDorisAtlasHCL to omit dynamic_partition.start when 0:\n%s", omittedHCL)
+	}
+	posStart := omittedStart
+	posStart.DynamicPartitionStart = 5
+	if posStart.BuildDorisCreateTableSQL("", 0) != "" {
+		t.Fatal("expected runtime BuildDorisCreateTableSQL to reject DynamicPartitionStart > 0")
+	}
+	hclBadEnable := strings.ReplaceAll(before.BuildDorisAtlasHCL("", 0), ` + "`" + `"dynamic_partition.enable" = "true"` + "`" + `, ` + "`" + `"dynamic_partition.enable" = "flase"` + "`" + `)
+	if _, err := ParseDorisAtlasHCL(hclBadEnable); err == nil {
+		t.Fatal("expected runtime ParseDorisAtlasHCL to reject dynamic_partition.enable = \"flase\"")
+	}
+	reservedOrder := omittedStart
+	reservedOrder.DatabaseName = "order"
+	if got := reservedOrder.BuildDorisCreateTableSQL("", 0); !strings.Contains(got, "CREATE TABLE IF NOT EXISTS internal.` + "`order`" + `.llm_spans (") {
+		t.Fatalf("expected runtime BuildDorisCreateTableSQL to backtick-quote reserved DB name:\n%s", got)
+	}
 }
 `
 	if err := os.WriteFile(filepath.Join(tmpDir, "roundtrip_test.go"), []byte(mockProtoAndTest), 0o644); err != nil {
@@ -1199,5 +1268,231 @@ func TestDorisMapScanEdgeCasesAndRuntimeHelpers(t *testing.T) {
 	testCmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := testCmd.CombinedOutput(); err != nil {
 		t.Fatalf("compiled DorisMap roundtrip test failed: %v\n%s", err, strings.TrimSpace(string(out)))
+	}
+}
+
+func TestRound2CodeRabbitFixes_DorisDDLAndHCLAndCodegen(t *testing.T) {
+	// 1. Omitted DynamicPartitionStart == 0 in DDL and HCL; rejected when > 0.
+	base := DorisTableDescriptor{
+		TableName:                "llm_spans",
+		DatabaseScope:            "GLOBAL_PLATFORM",
+		DatabaseName:             "candela",
+		SyncTier:                 "INTERNAL_ONLY",
+		UniqueKeyColumns:         []string{"span_date", "span_id"},
+		PartitionByColumns:       []string{"span_date"},
+		DistributedByColumn:      "span_id",
+		DynamicPartitionTimeUnit: "DAY",
+		DynamicPartitionStart:    0,
+		DynamicPartitionEnd:      3,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "span_date", DorisType: "DATEV2", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+			{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+		},
+	}
+	for label, rendered := range map[string]string{
+		"DorisSQL":     base.BuildDorisCreateTableSQL("", 0),
+		"StarRocksSQL": base.BuildStarRocksCreateTableSQL("", 0),
+		"DorisHCL":     base.BuildDorisAtlasHCL("", 0),
+		"StarRocksHCL": base.BuildStarRocksAtlasHCL("", 0),
+	} {
+		if rendered == "" {
+			t.Fatalf("%s unexpectedly returned empty string", label)
+		}
+		if strings.Contains(rendered, "dynamic_partition.start") {
+			t.Errorf("%s should omit dynamic_partition.start when DynamicPartitionStart == 0:\n%s", label, rendered)
+		}
+	}
+	posStart := base
+	posStart.DynamicPartitionStart = 1
+	if posStart.BuildDorisCreateTableSQL("", 0) != "" || posStart.BuildStarRocksCreateTableSQL("", 0) != "" ||
+		posStart.BuildDorisAtlasHCL("", 0) != "" || posStart.BuildStarRocksAtlasHCL("", 0) != "" {
+		t.Errorf("expected positive DynamicPartitionStart to be rejected by DDL and HCL builders")
+	}
+
+	// 2. Non-date dynamic partition column (VARCHAR) is rejected in DDL and HCL.
+	nonDateDyn := base
+	nonDateDyn.Columns = []DorisColumnDescriptor{
+		{ColumnName: "span_date", DorisType: "VARCHAR(32)", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+		{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+	}
+	if nonDateDyn.BuildDorisCreateTableSQL("", 0) != "" || nonDateDyn.BuildStarRocksCreateTableSQL("", 0) != "" ||
+		nonDateDyn.BuildDorisAtlasHCL("", 0) != "" || nonDateDyn.BuildStarRocksAtlasHCL("", 0) != "" {
+		t.Errorf("expected non-DATE/DATETIME dynamic partition column to be rejected")
+	}
+
+	// 3. Invalid dynamic_partition.enable = "flase" returns a parse error in ParseDorisAtlasHCL.
+	badEnableHCL := strings.ReplaceAll(base.BuildDorisAtlasHCL("", 0), `"dynamic_partition.enable" = "true"`, `"dynamic_partition.enable" = "flase"`)
+	if _, err := ParseDorisAtlasHCL(badEnableHCL); err == nil {
+		t.Errorf("expected ParseDorisAtlasHCL to reject dynamic_partition.enable = \"flase\"")
+	}
+
+	// 4. Backtick-quote GLOBAL_PLATFORM reserved SQL keyword database names in DDL.
+	reservedDB := base
+	reservedDB.DatabaseName = "order"
+	reservedDB.SyncTier = "WHOLE_TABLE"
+	reservedDB.IcebergCatalog = "azra_lake"
+	if got := reservedDB.BuildDorisCreateTableSQL("", 0); !strings.Contains(got, "CREATE TABLE IF NOT EXISTS internal.`order`.llm_spans (") {
+		t.Errorf("expected Doris DDL to backtick-quote reserved DB name:\n%s", got)
+	}
+	if got := reservedDB.BuildStarRocksCreateTableSQL("", 0); !strings.Contains(got, "CREATE TABLE IF NOT EXISTS internal.`order`.llm_spans (") {
+		t.Errorf("expected StarRocks DDL to backtick-quote reserved DB name:\n%s", got)
+	}
+	if got := reservedDB.BuildIcebergCreateTableSQL(""); !strings.Contains(got, "CREATE TABLE IF NOT EXISTS azra_lake.`order`.llm_spans (") {
+		t.Errorf("expected Iceberg DDL to backtick-quote reserved DB name:\n%s", got)
+	}
+
+	// 5. Physical MAP<VARCHAR(64), VARCHAR(256)> preserved across Iceberg HCL import & migration.
+	mapTbl := DorisTableDescriptor{
+		TableName:        "llm_spans",
+		DatabaseScope:    "GLOBAL_PLATFORM",
+		DatabaseName:     "candela",
+		SyncTier:         "WHOLE_TABLE",
+		IcebergCatalog:   "azra_lake",
+		UniqueKeyColumns: []string{"span_id"},
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "span_id", DorisType: "VARCHAR(64)", IcebergType: "STRING", Nullable: false, IsUniqueKey: true},
+			{ColumnName: "attributes", DorisType: "MAP<VARCHAR(64), VARCHAR(256)>", IcebergType: "MAP<VARCHAR(64), VARCHAR(256)>", Nullable: false},
+		},
+	}
+	iceHCL := mapTbl.BuildIcebergAtlasHCL("")
+	parsedIce, err := ParseDorisAtlasHCL(iceHCL)
+	if err != nil || len(parsedIce) != 1 {
+		t.Fatalf("ParseDorisAtlasHCL(iceHCL) failed: err=%v len=%d", err, len(parsedIce))
+	}
+	if got := parsedIce[0].Columns[1].IcebergType; got != "MAP<VARCHAR(64), VARCHAR(256)>" {
+		t.Errorf("parsed IcebergType for MAP column = %q, want MAP<VARCHAR(64), VARCHAR(256)>", got)
+	}
+	if reIceHCL := parsedIce[0].BuildIcebergAtlasHCL(""); reIceHCL != iceHCL {
+		t.Errorf("BuildIcebergAtlasHCL not idempotent for MAP column:\n--- first ---\n%s\n--- second ---\n%s", iceHCL, reIceHCL)
+	}
+	if stmts, err := BuildIcebergAlterTableSQL(parsedIce[0], mapTbl, ""); err != nil || len(stmts) != 0 {
+		t.Errorf("expected no-op Iceberg ALTER after HCL round-trip, got stmts=%v err=%v", stmts, err)
+	}
+
+	// 6. Proto codegen validations: SQL MAP vs proto map mismatch, non-date dynamic partition, positive start, and DorisMap gating.
+	deps := googleDateAndTimestampFDPs()
+
+	// 6a. DorisMap emission gated: lakehouse.proto (no map columns) must NOT emit DorisMap.
+	lakeFDS := buildFileDescriptorSet(t)
+	lakeGen := newPlugin(t, lakeFDS, []string{"lakehouse.proto"})
+	for _, f := range lakeGen.Files {
+		if f.Generate {
+			if err := NewRunner().GenerateFile(lakeGen, f, &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err != nil {
+				t.Fatalf("lakehouse GenerateFile failed: %v", err)
+			}
+		}
+	}
+	for _, gf := range lakeGen.Response().File {
+		if strings.Contains(gf.GetContent(), "type DorisMap[") {
+			t.Errorf("expected %s (no map columns) not to emit DorisMap", gf.GetName())
+		}
+	}
+
+	// 6b. SQL MAP<VARCHAR(64), VARCHAR(256)> on map<string, int32> must fail codegen.
+	makeMapMismatchFDP := func(valType descriptorpb.FieldDescriptorProto_Type, keyType descriptorpb.FieldDescriptorProto_Type, dorisType, iceType string) *descriptorpb.FileDescriptorProto {
+		entry := &descriptorpb.DescriptorProto{
+			Name:    proto.String("AttrsEntry"),
+			Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: keyType.Enum(), JsonName: proto.String("key")},
+				{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: valType.Enum(), JsonName: proto.String("value")},
+			},
+		}
+		fo := &descriptorpb.FieldOptions{}
+		proto.SetExtension(fo, proto2typepb.E_Field, &proto2typepb.FieldOptions{
+			Column: &proto2typepb.ColumnOptions{DorisType: dorisType, IcebergType: iceType},
+		})
+		mo := &descriptorpb.MessageOptions{}
+		proto.SetExtension(mo, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+			Table: &proto2typepb.TableOptions{
+				TableName:        "map_test",
+				DatabaseScope:    "GLOBAL_PLATFORM",
+				DatabaseName:     "candela",
+				SyncTier:         "INTERNAL_ONLY",
+				UniqueKeyColumns: []string{"id"},
+			},
+		})
+		idFO := &descriptorpb.FieldOptions{}
+		proto.SetExtension(idFO, proto2typepb.E_Field, &proto2typepb.FieldOptions{
+			Column: &proto2typepb.ColumnOptions{DorisType: "VARCHAR(64)", IsUniqueKey: true},
+		})
+		return &descriptorpb.FileDescriptorProto{
+			Syntax:  proto.String("proto3"),
+			Name:    proto.String("map_mismatch.proto"),
+			Package: proto.String("test.mapmismatch.v1"),
+			Options: &descriptorpb.FileOptions{GoPackage: proto.String("example.com/mm/v1;mmv1")},
+			MessageType: []*descriptorpb.DescriptorProto{
+				{
+					Name:       proto.String("MapMismatch"),
+					Options:    mo,
+					NestedType: []*descriptorpb.DescriptorProto{entry},
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{Name: proto.String("id"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("id"), Options: idFO},
+						{Name: proto.String("attrs"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".test.mapmismatch.v1.MapMismatch.AttrsEntry"), JsonName: proto.String("attrs"), Options: fo},
+					},
+				},
+			},
+		}
+	}
+
+	mismatchCases := []struct {
+		name      string
+		keyType   descriptorpb.FieldDescriptorProto_Type
+		valType   descriptorpb.FieldDescriptorProto_Type
+		dorisType string
+		iceType   string
+		wantErr   bool
+	}{
+		{"string_int32_annotated_varchar_varchar", descriptorpb.FieldDescriptorProto_TYPE_STRING, descriptorpb.FieldDescriptorProto_TYPE_INT32, "MAP<VARCHAR(64), VARCHAR(256)>", "", true},
+		{"int32_string_annotated_varchar_varchar", descriptorpb.FieldDescriptorProto_TYPE_INT32, descriptorpb.FieldDescriptorProto_TYPE_STRING, "MAP<VARCHAR(64), VARCHAR(256)>", "", true},
+		{"string_int32_iceberg_string_string", descriptorpb.FieldDescriptorProto_TYPE_STRING, descriptorpb.FieldDescriptorProto_TYPE_INT32, "", "MAP<STRING, STRING>", true},
+		{"string_int32_annotated_varchar_int", descriptorpb.FieldDescriptorProto_TYPE_STRING, descriptorpb.FieldDescriptorProto_TYPE_INT32, "MAP<VARCHAR(64), INT>", "", false},
+	}
+	for _, mc := range mismatchCases {
+		t.Run(mc.name, func(t *testing.T) {
+			fdp := makeMapMismatchFDP(mc.valType, mc.keyType, mc.dorisType, mc.iceType)
+			g := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fdp}}, []string{"map_mismatch.proto"})
+			err := NewRunner().GenerateFile(g, g.Files[0], &Options{Lang: "go", Backend: "doris", DorisMode: "go"})
+			if mc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", mc.name)
+			}
+			if !mc.wantErr && err != nil {
+				t.Fatalf("expected nil error for %s, got %v", mc.name, err)
+			}
+		})
+	}
+
+	// 6c. Proto codegen rejects non-date dynamic partition column and positive dynamic_partition_start.
+	badDynFDP := buildCandelaLLMSpansFDP(false)
+	badDynFDP.MessageType[0].Field[0].Type = descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()
+	badDynFDP.MessageType[0].Field[0].TypeName = nil
+	foStr := &descriptorpb.FieldOptions{}
+	proto.SetExtension(foStr, proto2typepb.E_Field, &proto2typepb.FieldOptions{
+		Column: &proto2typepb.ColumnOptions{ColumnName: "span_date", DorisType: "VARCHAR(32)", IsUniqueKey: true, IsPartitionKey: true},
+	})
+	badDynFDP.MessageType[0].Field[0].Options = foStr
+	badDynGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, deps...), badDynFDP)}, []string{"llm_spans.proto"})
+	if err := NewRunner().GenerateFile(badDynGen, badDynGen.Files[len(deps)], &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err == nil {
+		t.Errorf("expected codegen error for dynamic_partition_time_unit on VARCHAR(32) partition column")
+	}
+
+	posStartFDP := buildCandelaLLMSpansFDP(false)
+	moPos := &descriptorpb.MessageOptions{}
+	proto.SetExtension(moPos, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+		Table: &proto2typepb.TableOptions{
+			TableName:                "llm_spans",
+			DatabaseScope:            "GLOBAL_PLATFORM",
+			DatabaseName:             "candela",
+			SyncTier:                 "INTERNAL_ONLY",
+			UniqueKeyColumns:         []string{"span_date", "trace_id", "span_id"},
+			PartitionByColumns:       []string{"span_date"},
+			DynamicPartitionTimeUnit: "DAY",
+			DynamicPartitionStart:    5,
+		},
+	})
+	posStartFDP.MessageType[0].Options = moPos
+	posStartGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, deps...), posStartFDP)}, []string{"llm_spans.proto"})
+	if err := NewRunner().GenerateFile(posStartGen, posStartGen.Files[len(deps)], &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err == nil {
+		t.Errorf("expected codegen error for positive dynamic_partition_start")
 	}
 }

@@ -972,7 +972,11 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
 	}
 	// 3. Dynamic-partition property updates (SET (...)).
-	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+	dynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, false)
+	if err != nil {
+		return nil, err
+	}
+	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
 	}
 	return stmts, nil
@@ -1041,7 +1045,11 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
 	}
-	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+	dynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, true)
+	if err != nil {
+		return nil, err
+	}
+	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
 	}
 	return stmts, nil
@@ -1058,11 +1066,34 @@ func effectiveDorisDynamicPartitionPrefix(t DorisTableDescriptor) string {
 	return p
 }
 
-func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string) string {
+func validateDorisDynamicPartitionAlterLayout(after DorisTableDescriptor, useStarRocks bool) error {
+	afterParts := effectiveDorisPhysicalPartitionCols(after)
+	if len(afterParts) != 1 {
+		return fmt.Errorf("dynamic partitioning on table %q requires exactly one physical range partition column (got %d)", after.TableName, len(afterParts))
+	}
+	partCol := afterParts[0]
+	var colType string
+	for _, c := range after.Columns {
+		if c.ColumnName == partCol {
+			if useStarRocks {
+				colType = dorisColumnStarRocksDDLType(c.DorisType, c.IcebergType)
+			} else {
+				colType = resolveDorisAlterColumnType(c)
+			}
+			break
+		}
+	}
+	if !isDorisDynamicPartitionColumnType(colType) {
+		return fmt.Errorf("dynamic partitioning on table %q requires partition column %q to have a DATE or DATETIME type (got %q)", after.TableName, partCol, colType)
+	}
+	return nil
+}
+
+func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string, useStarRocks bool) (string, error) {
 	beforeUnit := strings.ToUpper(strings.TrimSpace(before.DynamicPartitionTimeUnit))
 	afterUnit := strings.ToUpper(strings.TrimSpace(after.DynamicPartitionTimeUnit))
 	if beforeUnit == "" && afterUnit == "" {
-		return ""
+		return "", nil
 	}
 	var props []string
 	if beforeUnit == "" && afterUnit != "" {
@@ -1073,7 +1104,11 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		props = append(props,
 			fmt.Sprintf(`"dynamic_partition.enable" = %q`, enableVal),
 			fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit),
-			fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart),
+		)
+		if after.DynamicPartitionStart < 0 {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
+		}
+		props = append(props,
 			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
 			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
 		)
@@ -1090,7 +1125,7 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		if beforeUnit != afterUnit {
 			props = append(props, fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit))
 		}
-		if before.DynamicPartitionStart != after.DynamicPartitionStart {
+		if before.DynamicPartitionStart != after.DynamicPartitionStart && after.DynamicPartitionStart < 0 {
 			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
 		}
 		if before.DynamicPartitionEnd != after.DynamicPartitionEnd {
@@ -1103,9 +1138,14 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		}
 	}
 	if len(props) == 0 {
-		return ""
+		return "", nil
 	}
-	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", "))
+	if afterUnit != "" {
+		if err := validateDorisDynamicPartitionAlterLayout(after, useStarRocks); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", ")), nil
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered
@@ -1461,7 +1501,7 @@ func dorisQualifiedTableName(t DorisTableDescriptor, slug string) string {
 	case "GLOBAL_TELEMETRY":
 		return "internal.telemetry." + t.TableName
 	case "GLOBAL_PLATFORM":
-		return "internal." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		return "internal." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 	default:
 		return "internal.tenant_" + slug + "." + t.TableName
 	}
@@ -1480,7 +1520,7 @@ func icebergQualifiedTableName(t DorisTableDescriptor, slug string) string {
 	case "GLOBAL_TERMINOLOGY_RAG":
 		return catalog + ".terminology_rag." + t.TableName
 	case "GLOBAL_PLATFORM":
-		return catalog + "." + strings.TrimSpace(t.DatabaseName) + "." + t.TableName
+		return catalog + "." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 	default:
 		return catalog + ".tenant_" + slug + "." + t.TableName
 	}
