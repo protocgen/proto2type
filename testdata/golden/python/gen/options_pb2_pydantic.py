@@ -144,6 +144,12 @@ metadata on a message. Wire-compatible with legacy table metadata extension 5020
     foreign_keys: list[ForeignKeyDef] = Field(default_factory=list, description='Explicit table-level or composite foreign keys for relational (PostgreSQL) tables.')
     singleton_check_name: str | None = Field(default=None, description='Optional override for the singleton table CHECK constraint name (default: chk_<table>_singleton).')
     singleton_check_expr: str | None = Field(default=None, description='Optional override for the singleton table CHECK constraint expression (default: (singleton = true)).')
+    database_name: str = Field(default='', description='Physical database name for GLOBAL_PLATFORM-scoped tables (e.g. \"candela\").')
+    buckets: int = Field(default=0, description='Explicit Apache Doris / StarRocks hash bucket count (overrides AUTO when > 0).')
+    dynamic_partition_time_unit: str = Field(default='', description='Dynamic partition time unit (e.g. \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\", \"HOUR\").')
+    dynamic_partition_start: int = Field(default=0, description='Dynamic partition start offset relative to current time (e.g. -365).')
+    dynamic_partition_end: int = Field(default=0, description='Dynamic partition end offset relative to current time (e.g. 7).')
+    dynamic_partition_prefix: str = Field(default='', description='Dynamic partition name prefix (e.g. \"p\").')
 
 
 def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: list[str]) -> None:
@@ -200,6 +206,18 @@ def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: 
             dst.singleton_check_name = src.singleton_check_name
         elif path == "singleton_check_expr":
             dst.singleton_check_expr = src.singleton_check_expr
+        elif path == "database_name":
+            dst.database_name = src.database_name
+        elif path == "buckets":
+            dst.buckets = src.buckets
+        elif path == "dynamic_partition_time_unit":
+            dst.dynamic_partition_time_unit = src.dynamic_partition_time_unit
+        elif path == "dynamic_partition_start":
+            dst.dynamic_partition_start = src.dynamic_partition_start
+        elif path == "dynamic_partition_end":
+            dst.dynamic_partition_end = src.dynamic_partition_end
+        elif path == "dynamic_partition_prefix":
+            dst.dynamic_partition_prefix = src.dynamic_partition_prefix
 
 class MessageOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)

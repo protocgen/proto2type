@@ -40,6 +40,9 @@ type goGenerator struct {
 	// emittedDorisDateHelpers tracks Go packages that have already had the
 	// google.type.Date Doris conversion helpers emitted.
 	emittedDorisDateHelpers map[protogen.GoImportPath]bool
+	// emittedDorisMapTypes tracks Go packages that have already had DorisMap
+	// and its JSON scan/normalize helpers emitted.
+	emittedDorisMapTypes map[protogen.GoImportPath]bool
 	// emittedPostgresTypes tracks Go packages that have already had the shared
 	// PostgresTableDescriptor type emitted.
 	emittedPostgresTypes map[protogen.GoImportPath]bool
@@ -57,6 +60,7 @@ func newGoGenerator() *goGenerator {
 		emittedSearchIndexFiles: make(map[string]string),
 		emittedDorisTypes:       make(map[protogen.GoImportPath]bool),
 		emittedDorisDateHelpers: make(map[protogen.GoImportPath]bool),
+		emittedDorisMapTypes:    make(map[protogen.GoImportPath]bool),
 		emittedPostgresTypes:    make(map[protogen.GoImportPath]bool),
 		seenPostgresTables:      make(map[string]string),
 	}

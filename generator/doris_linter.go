@@ -232,6 +232,11 @@ func dorisScopeTableIdentity(t DorisTableDescriptor) string {
 	if scope == "" || scope == "UNSPECIFIED" {
 		scope = "TENANT"
 	}
+	if scope == "GLOBAL_PLATFORM" {
+		if db := strings.TrimSpace(t.DatabaseName); db != "" {
+			return scope + ":" + db + "\x00" + tableName
+		}
+	}
 	return scope + "\x00" + tableName
 }
 
@@ -263,6 +268,11 @@ func dorisTableEvolutionIdentity(t DorisTableDescriptor) string {
 	scope := strings.TrimSpace(t.DatabaseScope)
 	if scope == "" || scope == "UNSPECIFIED" {
 		scope = "TENANT"
+	}
+	if scope == "GLOBAL_PLATFORM" {
+		if db := strings.TrimSpace(t.DatabaseName); db != "" {
+			scope = scope + ":" + db
+		}
 	}
 	catalog := strings.TrimSpace(t.IcebergCatalog)
 	if catalog == "" {
@@ -961,6 +971,14 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
 	}
+	// 3. Dynamic-partition property updates (SET (...)).
+	dynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, false)
+	if err != nil {
+		return nil, err
+	}
+	if dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
 }
 
@@ -1027,7 +1045,107 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
 	}
+	dynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, true)
+	if err != nil {
+		return nil, err
+	}
+	if dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
+}
+
+func effectiveDorisDynamicPartitionPrefix(t DorisTableDescriptor) string {
+	if strings.TrimSpace(t.DynamicPartitionTimeUnit) == "" {
+		return ""
+	}
+	p := strings.TrimSpace(t.DynamicPartitionPrefix)
+	if p == "" {
+		return "p"
+	}
+	return p
+}
+
+func validateDorisDynamicPartitionAlterLayout(after DorisTableDescriptor, useStarRocks bool) error {
+	afterParts := effectiveDorisPhysicalPartitionCols(after)
+	if len(afterParts) != 1 {
+		return fmt.Errorf("dynamic partitioning on table %q requires exactly one physical range partition column (got %d)", after.TableName, len(afterParts))
+	}
+	partCol := afterParts[0]
+	var colType string
+	for _, c := range after.Columns {
+		if c.ColumnName == partCol {
+			if useStarRocks {
+				colType = dorisColumnStarRocksDDLType(c.DorisType, c.IcebergType)
+			} else {
+				colType = resolveDorisAlterColumnType(c)
+			}
+			break
+		}
+	}
+	if !isDorisDynamicPartitionColumnType(colType) {
+		return fmt.Errorf("dynamic partitioning on table %q requires partition column %q to have a DATE or DATETIME type (got %q)", after.TableName, partCol, colType)
+	}
+	return nil
+}
+
+func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string, useStarRocks bool) (string, error) {
+	beforeUnit := strings.ToUpper(strings.TrimSpace(before.DynamicPartitionTimeUnit))
+	afterUnit := strings.ToUpper(strings.TrimSpace(after.DynamicPartitionTimeUnit))
+	if beforeUnit == "" && afterUnit == "" {
+		return "", nil
+	}
+	var props []string
+	if beforeUnit == "" && afterUnit != "" {
+		enableVal := "true"
+		if after.DynamicPartitionDisabled {
+			enableVal = "false"
+		}
+		props = append(props,
+			fmt.Sprintf(`"dynamic_partition.enable" = %q`, enableVal),
+			fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit),
+		)
+		if after.DynamicPartitionStart < 0 {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
+		}
+		props = append(props,
+			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
+			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
+		)
+	} else if beforeUnit != "" && afterUnit == "" {
+		if !before.DynamicPartitionDisabled {
+			props = append(props, `"dynamic_partition.enable" = "false"`)
+		}
+	} else {
+		beforeEnabled := !before.DynamicPartitionDisabled
+		afterEnabled := !after.DynamicPartitionDisabled
+		if beforeEnabled != afterEnabled {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.enable" = "%t"`, afterEnabled))
+		}
+		if beforeUnit != afterUnit {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit))
+		}
+		if before.DynamicPartitionStart != after.DynamicPartitionStart && after.DynamicPartitionStart < 0 {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
+		}
+		if before.DynamicPartitionEnd != after.DynamicPartitionEnd {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd))
+		}
+		beforePrefix := effectiveDorisDynamicPartitionPrefix(before)
+		afterPrefix := effectiveDorisDynamicPartitionPrefix(after)
+		if beforePrefix != afterPrefix {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.prefix" = %q`, afterPrefix))
+		}
+	}
+	if len(props) == 0 {
+		return "", nil
+	}
+	if afterUnit != "" {
+		if err := validateDorisDynamicPartitionAlterLayout(after, useStarRocks); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", ")), nil
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered
@@ -1382,6 +1500,8 @@ func dorisQualifiedTableName(t DorisTableDescriptor, slug string) string {
 		return "internal.terminology_rag." + t.TableName
 	case "GLOBAL_TELEMETRY":
 		return "internal.telemetry." + t.TableName
+	case "GLOBAL_PLATFORM":
+		return "internal." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 	default:
 		return "internal.tenant_" + slug + "." + t.TableName
 	}
@@ -1399,6 +1519,8 @@ func icebergQualifiedTableName(t DorisTableDescriptor, slug string) string {
 		return catalog + ".telemetry." + t.TableName
 	case "GLOBAL_TERMINOLOGY_RAG":
 		return catalog + ".terminology_rag." + t.TableName
+	case "GLOBAL_PLATFORM":
+		return catalog + "." + formatDorisDDLColumnIdent(strings.TrimSpace(t.DatabaseName)) + "." + t.TableName
 	default:
 		return catalog + ".tenant_" + slug + "." + t.TableName
 	}

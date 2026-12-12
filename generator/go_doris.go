@@ -23,6 +23,9 @@ type dorisColumnIR struct {
 	IsTimestamp    bool
 	IsDate         bool
 	ArrayKind      string // "", "string", "float32", "float64", "int32", "int64", "uint64", "bool"
+	IsMap          bool
+	MapKeyGoType   string
+	MapValGoType   string
 	IsEnum         bool
 	IsStringEnum   bool
 	EnumPrefix     string
@@ -208,7 +211,8 @@ func (gg *goGenerator) generateGoDorisConsolidated(gen *protogen.Plugin, files [
 		}
 
 		_, hasDateHelpers := findDateGoIdent(allTables)
-		usedSymbols := dorisSharedRuntimeSymbolOwners(hasDateHelpers)
+		hasMapColumns := hasDorisMapColumns(allTables)
+		usedSymbols := dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns)
 		for _, ft := range perFile {
 			for _, tbl := range ft.tables {
 				msgOwner := fmt.Sprintf("%s (%s)", tbl.Msg.Desc.FullName(), ft.file.Desc.Path())
@@ -241,6 +245,10 @@ func (gg *goGenerator) generateGoDorisConsolidated(gen *protogen.Plugin, files [
 		if !gg.emittedDorisTypes[goImportPath] {
 			gg.emittedDorisTypes[goImportPath] = true
 			emitDorisSharedRuntimeTypes(g)
+		}
+		if hasMapColumns && !gg.emittedDorisMapTypes[goImportPath] {
+			gg.emittedDorisMapTypes[goImportPath] = true
+			emitDorisMapRuntimeTypes(g)
 		}
 		if dateIdent, ok := findDateGoIdent(allTables); ok && !gg.emittedDorisDateHelpers[goImportPath] {
 			gg.emittedDorisDateHelpers[goImportPath] = true
@@ -277,6 +285,10 @@ func (gg *goGenerator) generateGoDorisConsolidated(gen *protogen.Plugin, files [
 }
 
 func dorisSharedRuntimeSymbolOwners(hasDateHelpers bool) map[string]string {
+	return dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, false)
+}
+
+func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) map[string]string {
 	syms := []string{
 		"DorisScanner",
 		"DorisStringArray",
@@ -337,6 +349,12 @@ func dorisSharedRuntimeSymbolOwners(hasDateHelpers bool) map[string]string {
 		"effectiveDorisSequenceCol",
 		"effectiveIcebergPartitionSpec",
 		"dorisNullableArrayValue",
+		"appendDorisDynamicPartitionProperties",
+		"appendDorisHCLDynamicPartitionProperties",
+		"isValidDorisDynamicPartitionTimeUnit",
+	}
+	if hasMapColumns {
+		syms = append(syms, "DorisMap", "dorisNullableMapValue", "normalizeDorisMapJSON", "parseDorisMapKey")
 	}
 	if hasDateHelpers {
 		syms = append(syms, "parseDorisDateToProto", "formatProtoDateToDoris")
@@ -443,6 +461,30 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	if !isValidDatabaseScope(meta.DatabaseScope) {
 		return fmt.Errorf("message %s: unsupported database_scope %q", fullName, meta.DatabaseScope)
 	}
+	dbName := strings.TrimSpace(meta.DatabaseName)
+	if meta.DatabaseScope == "GLOBAL_PLATFORM" {
+		if dbName == "" {
+			return fmt.Errorf("message %s: database_scope GLOBAL_PLATFORM requires a non-empty database_name", fullName)
+		}
+		if isReservedGlobalPlatformDatabaseName(dbName) {
+			return fmt.Errorf("message %s: database_name %q is reserved and cannot be used with database_scope GLOBAL_PLATFORM", fullName, meta.DatabaseName)
+		}
+	}
+	if dbName != "" && !isValidSQLIdentifier(dbName) {
+		return fmt.Errorf("message %s: invalid SQL identifier for database_name %q", fullName, meta.DatabaseName)
+	}
+	if meta.Buckets < 0 {
+		return fmt.Errorf("message %s: buckets cannot be negative (%d)", fullName, meta.Buckets)
+	}
+	if !isValidDynamicPartitionTimeUnit(meta.DynamicPartitionTimeUnit) {
+		return fmt.Errorf("message %s: unsupported dynamic_partition_time_unit %q", fullName, meta.DynamicPartitionTimeUnit)
+	}
+	if meta.DynamicPartitionStart > 0 {
+		return fmt.Errorf("message %s: dynamic_partition_start cannot be positive (%d)", fullName, meta.DynamicPartitionStart)
+	}
+	if prefix := strings.TrimSpace(meta.DynamicPartitionPrefix); prefix != "" && !isValidSQLIdentifier(prefix) {
+		return fmt.Errorf("message %s: invalid SQL identifier for dynamic_partition_prefix %q", fullName, meta.DynamicPartitionPrefix)
+	}
 	if !isValidSyncTier(meta.SyncTier) {
 		return fmt.Errorf("message %s: unsupported sync_tier %q", fullName, meta.SyncTier)
 	}
@@ -541,6 +583,20 @@ func isDorisArrayStructMeta(colMeta *DorisColumnMetaIR) bool {
 	return colMeta != nil && isDorisArrayStructType(colMeta.DorisType)
 }
 
+func isDorisMapType(t string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(t)), "MAP<")
+}
+
+func isDorisMapMeta(colMeta *DorisColumnMetaIR) bool {
+	if colMeta == nil {
+		return false
+	}
+	if isDorisMapType(colMeta.DorisType) {
+		return true
+	}
+	return colMeta.DorisType == "" && isDorisMapType(colMeta.IcebergType)
+}
+
 // buildDorisTableIR constructs the flattened column list and DorisTableDescriptor for msg.
 func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Options) (*dorisTableIR, error) {
 	if meta.StorageVaultName == "" && opts != nil && opts.DorisStorageVault != "" {
@@ -583,7 +639,8 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 			continue
 		}
 		isAnnotatedArrayStruct := f.Desc.IsList() && !f.Desc.IsMap() && f.Desc.Kind() == protoreflect.MessageKind && isDorisArrayStructMeta(cm)
-		if !isAnnotatedArrayStruct && (f.Desc.IsMap() || (f.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(f) && !isWellKnownDate(f))) {
+		isAnnotatedMap := f.Desc.IsMap() && isDorisMapMeta(cm)
+		if !isAnnotatedArrayStruct && !isAnnotatedMap && (f.Desc.IsMap() || (f.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(f) && !isWellKnownDate(f))) {
 			continue
 		}
 		rootGoNames[toPascalCase(string(f.Desc.Name()))] = true
@@ -652,7 +709,8 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 				!field.Desc.IsMap() &&
 				field.Desc.Kind() == protoreflect.MessageKind &&
 				isDorisArrayStructMeta(colMeta)
-			if !isAnnotatedArrayStruct && (field.Desc.IsMap() || (field.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(field) && !isWellKnownDate(field))) {
+			isAnnotatedMap := field.Desc.IsMap() && isDorisMapMeta(colMeta)
+			if !isAnnotatedArrayStruct && !isAnnotatedMap && (field.Desc.IsMap() || (field.Desc.Kind() == protoreflect.MessageKind && !isWellKnownTimestamp(field) && !isWellKnownDate(field))) {
 				if colMeta != nil && !colMeta.isEmpty() {
 					return fmt.Errorf("field %s: message or map field cannot be a Doris column without inline_nested", field.Desc.FullName())
 				}
@@ -765,6 +823,26 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 
 	isIcebergOnly := meta.SyncTier == "ICEBERG_ONLY" ||
 		(meta.DatabaseScope == "GLOBAL_TERMINOLOGY" && meta.SyncTier == "RELEASE_PARTITIONED" && len(uks) == 0 && len(dupKeys) == 0)
+
+	dynUnit := strings.ToUpper(strings.TrimSpace(meta.DynamicPartitionTimeUnit))
+	if dynUnit != "" {
+		if len(partCols) != 1 {
+			return nil, fmt.Errorf("message %s: dynamic_partition_time_unit %q requires exactly one partition_by column (got %d)", msg.Desc.FullName(), dynUnit, len(partCols))
+		}
+		if !isIcebergOnly && !shouldEmitDorisPartitionBy(uks, partCols) {
+			return nil, fmt.Errorf("message %s: dynamic_partition_time_unit %q requires partition column %q to be included in unique_key_columns", msg.Desc.FullName(), dynUnit, partCols[0])
+		}
+		var partColType string
+		for _, c := range cols {
+			if c.ColDesc.ColumnName == partCols[0] {
+				partColType = c.ColDesc.DorisType
+				break
+			}
+		}
+		if !isDorisDynamicPartitionColumnType(partColType) {
+			return nil, fmt.Errorf("message %s: dynamic_partition_time_unit %q requires partition column %q to have a DATE or DATETIME type (got %q)", msg.Desc.FullName(), dynUnit, partCols[0], partColType)
+		}
+	}
 
 	// Apache Doris requires UNIQUE KEY and DUPLICATE KEY columns to precede value columns
 	// in configured key order. Move key columns to the schema prefix while preserving
@@ -881,26 +959,32 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 	}
 
 	desc := DorisTableDescriptor{
-		TableName:            meta.TableName,
-		MessageName:          msg.GoIdent.GoName,
-		DatabaseScope:        meta.DatabaseScope,
-		SyncTier:             meta.SyncTier,
-		UniqueKeyColumns:     uks,
-		PartitionByColumns:   partCols,
-		ColocateGroup:        meta.ColocateGroup,
-		SequenceCol:          seqCol,
-		InvertedIndexColumns: invCols,
-		NgramBfColumns:       ngramCols,
-		BloomFilterColumns:   bloomCols,
-		DistributedByColumn:  meta.DistributedByColumn,
-		DuplicateKeyColumns:  dupKeys,
-		FileCacheTTLSeconds:  meta.FileCacheTTLSeconds,
-		EmbeddingDimension:   meta.EmbeddingDimension,
-		StorageVaultName:     meta.StorageVaultName,
-		IcebergCatalog:       meta.IcebergCatalog,
-		WriterService:        meta.WriterService,
-		ReaderServices:       append([]string(nil), meta.ReaderServices...),
-		Columns:              colDescs,
+		TableName:                meta.TableName,
+		MessageName:              msg.GoIdent.GoName,
+		DatabaseScope:            meta.DatabaseScope,
+		DatabaseName:             strings.TrimSpace(meta.DatabaseName),
+		SyncTier:                 meta.SyncTier,
+		UniqueKeyColumns:         uks,
+		PartitionByColumns:       partCols,
+		ColocateGroup:            meta.ColocateGroup,
+		SequenceCol:              seqCol,
+		InvertedIndexColumns:     invCols,
+		NgramBfColumns:           ngramCols,
+		BloomFilterColumns:       bloomCols,
+		DistributedByColumn:      meta.DistributedByColumn,
+		DuplicateKeyColumns:      dupKeys,
+		FileCacheTTLSeconds:      meta.FileCacheTTLSeconds,
+		EmbeddingDimension:       meta.EmbeddingDimension,
+		StorageVaultName:         meta.StorageVaultName,
+		IcebergCatalog:           meta.IcebergCatalog,
+		WriterService:            meta.WriterService,
+		ReaderServices:           append([]string(nil), meta.ReaderServices...),
+		Buckets:                  int(meta.Buckets),
+		DynamicPartitionTimeUnit: dynUnit,
+		DynamicPartitionStart:    meta.DynamicPartitionStart,
+		DynamicPartitionEnd:      meta.DynamicPartitionEnd,
+		DynamicPartitionPrefix:   strings.TrimSpace(meta.DynamicPartitionPrefix),
+		Columns:                  colDescs,
 	}
 
 	return &dorisTableIR{
@@ -1020,6 +1104,9 @@ func buildDorisColumnIR(
 		goFieldType    string
 		baseScalarType string
 		arrayKind      string
+		isMap          bool
+		mapKeyGoType   string
+		mapValGoType   string
 		isPtr          bool
 		isUint64       bool
 		enumPrefix     string
@@ -1033,6 +1120,43 @@ func buildDorisColumnIR(
 	usePtrForScalar := field.Desc.HasOptionalKeyword() || isRealOneof
 
 	switch {
+	case field.Desc.IsMap():
+		mapKeyKind := field.Desc.MapKey().Kind()
+		mapValKind := field.Desc.MapValue().Kind()
+		switch mapKeyKind {
+		case protoreflect.StringKind,
+			protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+			protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+			protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+			protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		default:
+			return nil, fmt.Errorf("field %s: unsupported map key kind %v for Doris backend", field.Desc.FullName(), mapKeyKind)
+		}
+		switch mapValKind {
+		case protoreflect.BoolKind,
+			protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+			protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+			protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+			protoreflect.Uint64Kind, protoreflect.Fixed64Kind,
+			protoreflect.FloatKind, protoreflect.DoubleKind,
+			protoreflect.StringKind:
+		default:
+			return nil, fmt.Errorf("field %s: unsupported map value kind %v for Doris backend", field.Desc.FullName(), mapValKind)
+		}
+		if colMeta.DorisType != "" {
+			if err := validateDorisMapSQLType(field, colMeta.DorisType, "doris_type", mapKeyKind, mapValKind); err != nil {
+				return nil, err
+			}
+		}
+		if colMeta.IcebergType != "" {
+			if err := validateDorisMapSQLType(field, colMeta.IcebergType, "iceberg_type", mapKeyKind, mapValKind); err != nil {
+				return nil, err
+			}
+		}
+		isMap = true
+		mapKeyGoType = goType(mapKeyKind)
+		mapValGoType = goType(mapValKind)
+		goFieldType = fmt.Sprintf("DorisMap[%s, %s]", mapKeyGoType, mapValGoType)
 	case isList:
 		switch field.Desc.Kind() {
 		case protoreflect.StringKind, protoreflect.EnumKind:
@@ -1131,6 +1255,9 @@ func buildDorisColumnIR(
 		IsTimestamp:    isTS,
 		IsDate:         isDt,
 		ArrayKind:      arrayKind,
+		IsMap:          isMap,
+		MapKeyGoType:   mapKeyGoType,
+		MapValGoType:   mapValGoType,
 		IsEnum:         isEnum,
 		IsStringEnum:   isStrEnum,
 		EnumPrefix:     enumPrefix,
@@ -1145,7 +1272,7 @@ func buildDorisColumnIR(
 // syncDorisColumnGoType derives IsPointer and GoFieldType for scalar and enum
 // columns from proto optionality/oneof membership and the finalized Doris Nullable flag.
 func syncDorisColumnGoType(c *dorisColumnIR) {
-	if c == nil || c.isArray() || c.IsTimestamp || c.IsDate || c.Field.Desc.Kind() == protoreflect.BytesKind {
+	if c == nil || c.isArray() || c.IsMap || c.IsTimestamp || c.IsDate || c.Field.Desc.Kind() == protoreflect.BytesKind {
 		return
 	}
 	if c.BaseScalarType == "" {
@@ -1169,7 +1296,7 @@ func isDorisColumnNullable(field *protogen.Field, colName string, isUK, isDupKey
 	if colMeta != nil && colMeta.DorisNullable != nil {
 		return *colMeta.DorisNullable
 	}
-	if field.Desc.IsList() {
+	if field.Desc.IsList() || field.Desc.IsMap() {
 		return false
 	}
 	if field.Desc.HasOptionalKeyword() || (field.Oneof != nil && !field.Oneof.Desc.IsSynthetic()) {
@@ -1193,7 +1320,32 @@ func isDorisColumnNullable(field *protogen.Field, colName string, isUK, isDupKey
 
 // defaultDorisSQLType infers a default Apache Doris 4.x SQL column type when
 // doris_type is not explicitly specified on column_meta.
+func defaultDorisScalarSQLType(kind protoreflect.Kind, stringLen int) string {
+	switch kind {
+	case protoreflect.BoolKind:
+		return "BOOLEAN"
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		return "INT"
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		return "BIGINT"
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return "LARGEINT"
+	case protoreflect.FloatKind:
+		return "FLOAT"
+	case protoreflect.DoubleKind:
+		return "DOUBLE"
+	default:
+		return fmt.Sprintf("VARCHAR(%d)", stringLen)
+	}
+}
+
 func defaultDorisSQLType(field *protogen.Field, colMeta *DorisColumnMetaIR, opts *Options) string {
+	if field.Desc.IsMap() {
+		keyType := defaultDorisScalarSQLType(field.Desc.MapKey().Kind(), 64)
+		valType := defaultDorisScalarSQLType(field.Desc.MapValue().Kind(), 256)
+		return fmt.Sprintf("MAP<%s, %s>", keyType, valType)
+	}
 	if field.Desc.IsList() {
 		switch field.Desc.Kind() {
 		case protoreflect.FloatKind:
@@ -1286,6 +1438,12 @@ func (gg *goGenerator) generateGoDorisFile(
 		emitDorisSharedRuntimeTypes(g)
 	}
 
+	// Emit DorisMap[K, V] and its JSON scan/normalize helpers once per Go package if any table has map columns.
+	if hasDorisMapColumns(tables) && !gg.emittedDorisMapTypes[goImportPath] {
+		gg.emittedDorisMapTypes[goImportPath] = true
+		emitDorisMapRuntimeTypes(g)
+	}
+
 	// Emit google.type.Date helpers once per Go package if any table in this file uses google.type.Date.
 	if dateIdent, ok := findDateGoIdent(tables); ok && !gg.emittedDorisDateHelpers[goImportPath] {
 		gg.emittedDorisDateHelpers[goImportPath] = true
@@ -1309,6 +1467,64 @@ func (gg *goGenerator) generateGoDorisFile(
 	g.P()
 
 	return nil
+}
+
+func hasDorisMapColumns(tables []*dorisTableIR) bool {
+	for _, t := range tables {
+		for _, c := range t.Columns {
+			if c.IsMap {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateDorisMapSQLType(field *protogen.Field, rawSQLType, attrName string, keyKind, valKind protoreflect.Kind) error {
+	trimmed := strings.TrimSpace(rawSQLType)
+	upper := strings.ToUpper(trimmed)
+	if !strings.HasPrefix(upper, "MAP<") || !strings.HasSuffix(upper, ">") {
+		return fmt.Errorf("field %s: %s %q must be MAP<K, V> for protobuf map field", field.Desc.FullName(), attrName, rawSQLType)
+	}
+	inner := trimmed[len("MAP<") : len(trimmed)-1]
+	kType, vType, ok := splitIcebergTopLevelComma(inner)
+	if !ok {
+		return fmt.Errorf("field %s: invalid %s %q for protobuf map field", field.Desc.FullName(), attrName, rawSQLType)
+	}
+	if !isDorisMapElementSQLTypeCompatibleWithProtoKind(kType, keyKind) {
+		return fmt.Errorf("field %s: %s %q key type %q is incompatible with protobuf map key kind %v", field.Desc.FullName(), attrName, rawSQLType, kType, keyKind)
+	}
+	if !isDorisMapElementSQLTypeCompatibleWithProtoKind(vType, valKind) {
+		return fmt.Errorf("field %s: %s %q value type %q is incompatible with protobuf map value kind %v", field.Desc.FullName(), attrName, rawSQLType, vType, valKind)
+	}
+	return nil
+}
+
+func isDorisMapElementSQLTypeCompatibleWithProtoKind(sqlType string, kind protoreflect.Kind) bool {
+	ut := strings.ToUpper(strings.TrimSpace(sqlType))
+	switch kind {
+	case protoreflect.StringKind:
+		return ut == "STRING" || ut == "TEXT" || ut == "VARCHAR" ||
+			(strings.HasPrefix(ut, "VARCHAR(") && strings.HasSuffix(ut, ")")) ||
+			(strings.HasPrefix(ut, "CHAR(") && strings.HasSuffix(ut, ")"))
+	case protoreflect.BoolKind:
+		return ut == "BOOLEAN" || ut == "BOOL"
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		return ut == "TINYINT" || ut == "SMALLINT" || ut == "INT" || ut == "INTEGER"
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		return ut == "INT" || ut == "INTEGER" || ut == "BIGINT" || ut == "LARGEINT" || ut == "LONG"
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		return ut == "TINYINT" || ut == "SMALLINT" || ut == "INT" || ut == "INTEGER" || ut == "BIGINT" || ut == "LONG"
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		normDec := strings.ReplaceAll(ut, " ", "")
+		return ut == "BIGINT" || ut == "LARGEINT" || ut == "LONG" || normDec == "DECIMAL(38,0)"
+	case protoreflect.FloatKind:
+		return ut == "FLOAT"
+	case protoreflect.DoubleKind:
+		return ut == "FLOAT" || ut == "DOUBLE"
+	default:
+		return false
+	}
 }
 
 // findDateGoIdent returns the protogen.GoIdent for google.type.Date if any column in tables uses it.
@@ -2009,6 +2225,12 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\trawInner := rawDT[len(\"ARRAY<\") : len(rawDT)-1]")
 	g.P("\t\treturn \"LIST<\" + (DorisColumnDescriptor{DorisType: rawInner}).CanonicalIcebergSpecType() + \">\"")
 	g.P("\t}")
+	g.P("\tif ", stringsHasPrefix, "(dt, \"MAP<\") && ", stringsHasSuffix, "(dt, \">\") {")
+	g.P("\t\trawInner := rawDT[len(\"MAP<\") : len(rawDT)-1]")
+	g.P("\t\tif k, v, ok := dorisSplitIcebergTopLevelComma(rawInner); ok {")
+	g.P("\t\t\treturn \"MAP<\" + (DorisColumnDescriptor{DorisType: k}).CanonicalIcebergSpecType() + \", \" + (DorisColumnDescriptor{DorisType: v}).CanonicalIcebergSpecType() + \">\"")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\tif ", stringsHasPrefix, "(dt, \"STRUCT<\") && ", stringsHasSuffix, "(dt, \">\") {")
 	g.P("\t\trawInner := rawDT[len(\"STRUCT<\") : len(rawDT)-1]")
 	g.P("\t\tif converted, ok := dorisConvertStructFields(rawInner, func(ft string) string {")
@@ -2024,33 +2246,39 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("// DorisTableDescriptor describes an Apache Doris and Apache Iceberg table")
 	g.P("// generated from a protobuf message annotated with table_meta.")
 	g.P("type DorisTableDescriptor struct {")
-	g.P("\tTableName            string")
-	g.P("\tMessageName          string")
-	g.P("\tDatabaseScope        string")
-	g.P("\tSyncTier             string")
-	g.P("\tUniqueKeyColumns     []string")
-	g.P("\tPartitionByColumns   []string")
-	g.P("\tColocateGroup        string")
-	g.P("\tSequenceCol          string")
-	g.P("\tSequenceColumn       string")
-	g.P("\tInvertedIndexColumns []string")
-	g.P("\tNgramBfColumns       []string")
-	g.P("\tBloomFilterColumns   []string")
-	g.P("\tDistributedByColumn  string")
-	g.P("\tDistributionColumns  []string")
-	g.P("\tDuplicateKeyColumns  []string")
-	g.P("\tFileCacheTTLSeconds  int32")
-	g.P("\tEmbeddingDimension   int32")
-	g.P("\tStorageVaultName     string")
-	g.P("\tIcebergCatalog       string")
-	g.P("\tIcebergPartitionSpec string")
-	g.P("\tWriterService        string")
-	g.P("\tReaderServices       []string")
-	g.P("\tBuckets              int")
-	g.P("\tAutoBuckets          bool")
-	g.P("\tEnableMoW            bool")
-	g.P("\tIndexes              []DorisIndexDescriptor")
-	g.P("\tColumns              []DorisColumnDescriptor")
+	g.P("\tTableName                string")
+	g.P("\tMessageName              string")
+	g.P("\tDatabaseScope            string")
+	g.P("\tDatabaseName             string")
+	g.P("\tSyncTier                 string")
+	g.P("\tUniqueKeyColumns         []string")
+	g.P("\tPartitionByColumns       []string")
+	g.P("\tColocateGroup            string")
+	g.P("\tSequenceCol              string")
+	g.P("\tSequenceColumn           string")
+	g.P("\tInvertedIndexColumns     []string")
+	g.P("\tNgramBfColumns           []string")
+	g.P("\tBloomFilterColumns       []string")
+	g.P("\tDistributedByColumn      string")
+	g.P("\tDistributionColumns      []string")
+	g.P("\tDuplicateKeyColumns      []string")
+	g.P("\tFileCacheTTLSeconds      int32")
+	g.P("\tEmbeddingDimension       int32")
+	g.P("\tStorageVaultName         string")
+	g.P("\tIcebergCatalog           string")
+	g.P("\tIcebergPartitionSpec     string")
+	g.P("\tWriterService            string")
+	g.P("\tReaderServices           []string")
+	g.P("\tBuckets                  int")
+	g.P("\tAutoBuckets              bool")
+	g.P("\tDynamicPartitionDisabled bool")
+	g.P("\tDynamicPartitionTimeUnit string")
+	g.P("\tDynamicPartitionStart    int32")
+	g.P("\tDynamicPartitionEnd      int32")
+	g.P("\tDynamicPartitionPrefix   string")
+	g.P("\tEnableMoW                bool")
+	g.P("\tIndexes                  []DorisIndexDescriptor")
+	g.P("\tColumns                  []DorisColumnDescriptor")
 	g.P("}")
 	g.P()
 
@@ -2204,11 +2432,30 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 
 	g.P("func isValidDorisDatabaseScope(scope string) bool {")
 	g.P("\tswitch scope {")
-	g.P("\tcase \"\", \"UNSPECIFIED\", \"TENANT\", \"GLOBAL_TERMINOLOGY\", \"GLOBAL_TERMINOLOGY_RAG\", \"GLOBAL_TELEMETRY\":")
+	g.P("\tcase \"\", \"UNSPECIFIED\", \"TENANT\", \"GLOBAL_TERMINOLOGY\", \"GLOBAL_TERMINOLOGY_RAG\", \"GLOBAL_TELEMETRY\", \"GLOBAL_PLATFORM\":")
 	g.P("\t\treturn true")
 	g.P("\tdefault:")
 	g.P("\t\treturn false")
 	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisDynamicPartitionTimeUnit(u string) bool {")
+	g.P("\tswitch ", stringsToUpper, "(", stringsTrimSpace, "(u)) {")
+	g.P("\tcase \"\", \"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isDorisDynamicPartitionColumnType(colType string) bool {")
+	g.P("\tdt := ", stringsToUpper, "(", stringsTrimSpace, "(colType))")
+	g.P("\tif dt == \"DATE\" || dt == \"DATEV2\" || dt == \"DATETIME\" || dt == \"DATETIMEV2\" {")
+	g.P("\t\treturn true")
+	g.P("\t}")
+	g.P("\treturn (", stringsHasPrefix, "(dt, \"DATETIME(\") || ", stringsHasPrefix, "(dt, \"DATETIMEV2(\")) && ", stringsHasSuffix, "(dt, \")\")")
 	g.P("}")
 	g.P()
 
@@ -2311,8 +2558,37 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 
+	g.P("func isReservedDorisGlobalPlatformDatabaseName(dbName string) bool {")
+	g.P("\tlower := ", stringsToLower, "(", stringsTrimSpace, "(dbName))")
+	g.P("\tswitch lower {")
+	g.P("\tcase \"telemetry\", \"audit\", \"terminology\", \"terminology_rag\":")
+	g.P("\t\treturn true")
+	g.P("\t}")
+	g.P("\treturn ", stringsHasPrefix, "(lower, \"tenant_\")")
+	g.P("}")
+	g.P()
+
 	g.P("func validateDorisDescriptor(t DorisTableDescriptor) bool {")
 	g.P("\tif !isValidDorisSQLIdentifier(t.TableName) || !isValidDorisDatabaseScope(t.DatabaseScope) || !isValidDorisSyncTier(t.SyncTier) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tdbName := ", stringsTrimSpace, "(t.DatabaseName)")
+	g.P("\tif t.DatabaseScope == \"GLOBAL_PLATFORM\" && (dbName == \"\" || isReservedDorisGlobalPlatformDatabaseName(dbName)) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif dbName != \"\" && !isValidDorisSQLIdentifier(dbName) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.Buckets < 0 {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif !isValidDorisDynamicPartitionTimeUnit(t.DynamicPartitionTimeUnit) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.DynamicPartitionStart > 0 {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif prefix := ", stringsTrimSpace, "(t.DynamicPartitionPrefix); prefix != \"\" && !isValidDorisSQLIdentifier(prefix) {")
 	g.P("\t\treturn false")
 	g.P("\t}")
 	g.P("\tif t.ColocateGroup != \"\" && !isValidDorisSQLIdentifier(t.ColocateGroup) {")
@@ -2869,6 +3145,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {")
 	g.P("\t\t\tbucketStr = \"8\"")
 	g.P("\t\t}")
+	g.P("\tcase \"GLOBAL_PLATFORM\":")
+	g.P("\t\tfullTableName = \"internal.\" + formatDorisDDLColumnIdent(", stringsTrimSpace, "(t.DatabaseName)) + \".\" + t.TableName")
+	g.P("\t\tif buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {")
+	g.P("\t\t\tbucketStr = \"AUTO\"")
+	g.P("\t\t}")
 	g.P("\tdefault:")
 	g.P("\t\tfullTableName = \"internal.tenant_\" + slug + \".\" + t.TableName")
 	g.P("\t}")
@@ -2934,6 +3215,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
+	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
+	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
+	g.P("\t\treturn \"\"")
+	g.P("\t}")
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(\"CREATE TABLE IF NOT EXISTS \")")
 	g.P("\tb.WriteString(fullTableName)")
@@ -2972,7 +3257,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tpartKind := \"LIST\"")
-	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" {")
 	g.P("\t\t\tpartKind = \"RANGE\"")
 	g.P("\t\t}")
 	g.P("\t\tb.WriteString(\"PARTITION BY \")")
@@ -3022,10 +3307,42 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif len(bloomCols) > 0 {")
 	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"bloom_filter_columns\" = %q`, ", stringsJoin, "(bloomCols, \", \")))")
 	g.P("\t}")
+	g.P("\tprops = appendDorisDynamicPartitionProperties(props, t, bucketStr)")
 	g.P("\tb.WriteString(\"PROPERTIES (\\n\")")
 	g.P("\tb.WriteString(", stringsJoin, "(props, \",\\n\"))")
 	g.P("\tb.WriteString(\"\\n);\")")
 	g.P("\treturn b.String()")
+	g.P("}")
+	g.P()
+
+	g.P("func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescriptor, bucketStr string) []string {")
+	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
+	g.P("\tif dynUnit == \"\" {")
+	g.P("\t\treturn props")
+	g.P("\t}")
+	g.P("\tdynPrefix := ", stringsTrimSpace, "(t.DynamicPartitionPrefix)")
+	g.P("\tif dynPrefix == \"\" {")
+	g.P("\t\tdynPrefix = \"p\"")
+	g.P("\t}")
+	g.P("\tenableVal := \"true\"")
+	g.P("\tif t.DynamicPartitionDisabled {")
+	g.P("\t\tenableVal = \"false\"")
+	g.P("\t}")
+	g.P("\tprops = append(props,")
+	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.enable\" = %q`, enableVal),")
+	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.time_unit\" = %q`, dynUnit),")
+	g.P("\t)")
+	g.P("\tif t.DynamicPartitionStart < 0 {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"dynamic_partition.start\" = \"%d\"`, t.DynamicPartitionStart))")
+	g.P("\t}")
+	g.P("\tprops = append(props,")
+	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.end\" = \"%d\"`, t.DynamicPartitionEnd),")
+	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.prefix\" = %q`, dynPrefix),")
+	g.P("\t)")
+	g.P("\tif bucketStr != \"\" && bucketStr != \"AUTO\" {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"dynamic_partition.buckets\" = %q`, bucketStr))")
+	g.P("\t}")
+	g.P("\treturn props")
 	g.P("}")
 	g.P()
 
@@ -3115,6 +3432,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {")
 	g.P("\t\t\tbucketStr = \"8\"")
 	g.P("\t\t}")
+	g.P("\tcase \"GLOBAL_PLATFORM\":")
+	g.P("\t\tfullTableName = \"internal.\" + formatDorisDDLColumnIdent(", stringsTrimSpace, "(t.DatabaseName)) + \".\" + t.TableName")
+	g.P("\t\tif buckets <= 0 && t.Buckets <= 0 && !t.AutoBuckets {")
+	g.P("\t\t\tbucketStr = \"\"")
+	g.P("\t\t}")
 	g.P("\tdefault:")
 	g.P("\t\tfullTableName = \"internal.tenant_\" + slug + \".\" + t.TableName")
 	g.P("\t}")
@@ -3180,6 +3502,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
+	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
+	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
+	g.P("\t\treturn \"\"")
+	g.P("\t}")
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(\"CREATE TABLE IF NOT EXISTS \")")
 	g.P("\tb.WriteString(fullTableName)")
@@ -3227,7 +3553,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tpartKind := \"LIST\"")
-	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") {")
+	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" {")
 	g.P("\t\t\tpartKind = \"RANGE\"")
 	g.P("\t\t}")
 	g.P("\t\tb.WriteString(\"PARTITION BY \")")
@@ -3277,6 +3603,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif len(bloomCols) > 0 {")
 	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"bloom_filter_columns\" = %q`, ", stringsJoin, "(bloomCols, \", \")))")
 	g.P("\t}")
+	g.P("\tprops = appendDorisDynamicPartitionProperties(props, t, bucketStr)")
 	g.P("\tb.WriteString(\"PROPERTIES (\\n\")")
 	g.P("\tb.WriteString(", stringsJoin, "(props, \",\\n\"))")
 	g.P("\tb.WriteString(\"\\n);\")")
@@ -3330,6 +3657,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tfullTableName = catalog + \".telemetry.\" + t.TableName")
 	g.P("\tcase \"GLOBAL_TERMINOLOGY_RAG\":")
 	g.P("\t\tfullTableName = catalog + \".terminology_rag.\" + t.TableName")
+	g.P("\tcase \"GLOBAL_PLATFORM\":")
+	g.P("\t\tfullTableName = catalog + \".\" + formatDorisDDLColumnIdent(", stringsTrimSpace, "(t.DatabaseName)) + \".\" + t.TableName")
 	g.P("\tdefault:")
 	g.P("\t\tfullTableName = catalog + \".tenant_\" + slug + \".\" + t.TableName")
 	g.P("\t}")
@@ -3596,6 +3925,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif scope == \"\" || scope == \"UNSPECIFIED\" {")
 	g.P("\t\tscope = \"TENANT\"")
 	g.P("\t}")
+	g.P("\tif scope == \"GLOBAL_PLATFORM\" {")
+	g.P("\t\tif db := ", stringsTrimSpace, "(t.DatabaseName); db != \"\" {")
+	g.P("\t\t\treturn scope + \":\" + db + \"\\x00\" + tableName")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\treturn scope + \"\\x00\" + tableName")
 	g.P("}")
 	g.P()
@@ -3621,6 +3955,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tscope := ", stringsTrimSpace, "(t.DatabaseScope)")
 	g.P("\tif scope == \"\" || scope == \"UNSPECIFIED\" {")
 	g.P("\t\tscope = \"TENANT\"")
+	g.P("\t}")
+	g.P("\tif scope == \"GLOBAL_PLATFORM\" {")
+	g.P("\t\tif db := ", stringsTrimSpace, "(t.DatabaseName); db != \"\" {")
+	g.P("\t\t\tscope = scope + \":\" + db")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tcatalog := ", stringsTrimSpace, "(t.IcebergCatalog)")
 	g.P("\tif catalog == \"\" {")
@@ -3808,6 +4147,13 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s ADD COLUMN %s;\", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))")
 	g.P("\t}")
+	g.P("\tdynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, false)")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn nil, err")
+	g.P("\t}")
+	g.P("\tif dynStmt != \"\" {")
+	g.P("\t\tstmts = append(stmts, dynStmt)")
+	g.P("\t}")
 	g.P("\treturn stmts, nil")
 	g.P("}")
 	g.P()
@@ -3872,7 +4218,109 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s ADD COLUMN %s;\", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))")
 	g.P("\t}")
+	g.P("\tdynStmt, err := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName, true)")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn nil, err")
+	g.P("\t}")
+	g.P("\tif dynStmt != \"\" {")
+	g.P("\t\tstmts = append(stmts, dynStmt)")
+	g.P("\t}")
 	g.P("\treturn stmts, nil")
+	g.P("}")
+	g.P()
+
+	g.P("func effectiveDorisDynamicPartitionPrefix(t DorisTableDescriptor) string {")
+	g.P("\tif ", stringsTrimSpace, "(t.DynamicPartitionTimeUnit) == \"\" {")
+	g.P("\t\treturn \"\"")
+	g.P("\t}")
+	g.P("\tp := ", stringsTrimSpace, "(t.DynamicPartitionPrefix)")
+	g.P("\tif p == \"\" {")
+	g.P("\t\treturn \"p\"")
+	g.P("\t}")
+	g.P("\treturn p")
+	g.P("}")
+	g.P()
+
+	g.P("func validateDorisDynamicPartitionAlterLayout(after DorisTableDescriptor, useStarRocks bool) error {")
+	g.P("\tafterParts := effectiveDorisPhysicalPartitionCols(after)")
+	g.P("\tif len(afterParts) != 1 {")
+	g.P("\t\treturn ", fmtErrorf, "(\"dynamic partitioning on table %q requires exactly one physical range partition column (got %d)\", after.TableName, len(afterParts))")
+	g.P("\t}")
+	g.P("\tpartCol := afterParts[0]")
+	g.P("\tvar colType string")
+	g.P("\tfor _, c := range after.Columns {")
+	g.P("\t\tif c.ColumnName == partCol {")
+	g.P("\t\t\tif useStarRocks {")
+	g.P("\t\t\t\tcolType = dorisColumnStarRocksDDLType(c.DorisType, c.IcebergType)")
+	g.P("\t\t\t} else {")
+	g.P("\t\t\t\tcolType = resolveDorisAlterColumnType(c)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tbreak")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif !isDorisDynamicPartitionColumnType(colType) {")
+	g.P("\t\treturn ", fmtErrorf, "(\"dynamic partitioning on table %q requires partition column %q to have a DATE or DATETIME type (got %q)\", after.TableName, partCol, colType)")
+	g.P("\t}")
+	g.P("\treturn nil")
+	g.P("}")
+	g.P()
+	g.P("func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string, useStarRocks bool) (string, error) {")
+	g.P("\tbeforeUnit := ", stringsToUpper, "(", stringsTrimSpace, "(before.DynamicPartitionTimeUnit))")
+	g.P("\tafterUnit := ", stringsToUpper, "(", stringsTrimSpace, "(after.DynamicPartitionTimeUnit))")
+	g.P("\tif beforeUnit == \"\" && afterUnit == \"\" {")
+	g.P("\t\treturn \"\", nil")
+	g.P("\t}")
+	g.P("\tvar props []string")
+	g.P("\tif beforeUnit == \"\" && afterUnit != \"\" {")
+	g.P("\t\tenableVal := \"true\"")
+	g.P("\t\tif after.DynamicPartitionDisabled {")
+	g.P("\t\t\tenableVal = \"false\"")
+	g.P("\t\t}")
+	g.P("\t\tprops = append(props,")
+	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.enable\" = %q`, enableVal),")
+	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.time_unit\" = %q`, afterUnit),")
+	g.P("\t\t)")
+	g.P("\t\tif after.DynamicPartitionStart < 0 {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.start\" = \"%d\"`, after.DynamicPartitionStart))")
+	g.P("\t\t}")
+	g.P("\t\tprops = append(props,")
+	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.end\" = \"%d\"`, after.DynamicPartitionEnd),")
+	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.prefix\" = %q`, effectiveDorisDynamicPartitionPrefix(after)),")
+	g.P("\t\t)")
+	g.P("\t} else if beforeUnit != \"\" && afterUnit == \"\" {")
+	g.P("\t\tif !before.DynamicPartitionDisabled {")
+	g.P("\t\t\tprops = append(props, `\"dynamic_partition.enable\" = \"false\"`)")
+	g.P("\t\t}")
+	g.P("\t} else {")
+	g.P("\t\tbeforeEnabled := !before.DynamicPartitionDisabled")
+	g.P("\t\tafterEnabled := !after.DynamicPartitionDisabled")
+	g.P("\t\tif beforeEnabled != afterEnabled {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.enable\" = \"%t\"`, afterEnabled))")
+	g.P("\t\t}")
+	g.P("\t\tif beforeUnit != afterUnit {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.time_unit\" = %q`, afterUnit))")
+	g.P("\t\t}")
+	g.P("\t\tif before.DynamicPartitionStart != after.DynamicPartitionStart && after.DynamicPartitionStart < 0 {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.start\" = \"%d\"`, after.DynamicPartitionStart))")
+	g.P("\t\t}")
+	g.P("\t\tif before.DynamicPartitionEnd != after.DynamicPartitionEnd {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.end\" = \"%d\"`, after.DynamicPartitionEnd))")
+	g.P("\t\t}")
+	g.P("\t\tbeforePrefix := effectiveDorisDynamicPartitionPrefix(before)")
+	g.P("\t\tafterPrefix := effectiveDorisDynamicPartitionPrefix(after)")
+	g.P("\t\tif beforePrefix != afterPrefix {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.prefix\" = %q`, afterPrefix))")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif len(props) == 0 {")
+	g.P("\t\treturn \"\", nil")
+	g.P("\t}")
+	g.P("\tif afterUnit != \"\" {")
+	g.P("\t\tif err := validateDorisDynamicPartitionAlterLayout(after, useStarRocks); err != nil {")
+	g.P("\t\t\treturn \"\", err")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn ", fmtSprintf, "(\"ALTER TABLE %s SET (%s);\", fullTableName, ", stringsJoin, "(props, \", \")), nil")
 	g.P("}")
 	g.P()
 	g.P("// BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered")
@@ -4337,6 +4785,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"internal.terminology_rag.\" + t.TableName")
 	g.P("\tcase \"GLOBAL_TELEMETRY\":")
 	g.P("\t\treturn \"internal.telemetry.\" + t.TableName")
+	g.P("\tcase \"GLOBAL_PLATFORM\":")
+	g.P("\t\treturn \"internal.\" + formatDorisDDLColumnIdent(", stringsTrimSpace, "(t.DatabaseName)) + \".\" + t.TableName")
 	g.P("\tdefault:")
 	g.P("\t\treturn \"internal.tenant_\" + slug + \".\" + t.TableName")
 	g.P("\t}")
@@ -4354,6 +4804,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn catalog + \".telemetry.\" + t.TableName")
 	g.P("\tcase \"GLOBAL_TERMINOLOGY_RAG\":")
 	g.P("\t\treturn catalog + \".terminology_rag.\" + t.TableName")
+	g.P("\tcase \"GLOBAL_PLATFORM\":")
+	g.P("\t\treturn catalog + \".\" + formatDorisDDLColumnIdent(", stringsTrimSpace, "(t.DatabaseName)) + \".\" + t.TableName")
 	g.P("\tdefault:")
 	g.P("\t\treturn catalog + \".tenant_\" + slug + \".\" + t.TableName")
 	g.P("\t}")
@@ -5201,6 +5653,515 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P()
 }
 
+// emitDorisMapRuntimeTypes emits DorisMap[K, V] and its JSON normalization/scan
+// helpers once per Go package when any table has a MAP<K, V> column.
+func emitDorisMapRuntimeTypes(g *protogen.GeneratedFile) {
+	driverValue := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "database/sql/driver", GoName: "Value"})
+	jsonDelim := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "Delim"})
+	jsonMarshal := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "Marshal"})
+	jsonNewDecoder := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "NewDecoder"})
+	jsonRawMessage := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "RawMessage"})
+	jsonUnmarshal := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "encoding/json", GoName: "Unmarshal"})
+	fmtErrorf := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "fmt", GoName: "Errorf"})
+	ioEOF := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "io", GoName: "EOF"})
+	strconvParseBool := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strconv", GoName: "ParseBool"})
+	strconvParseFloat := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strconv", GoName: "ParseFloat"})
+	strconvParseInt := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strconv", GoName: "ParseInt"})
+	strconvParseUint := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strconv", GoName: "ParseUint"})
+	stringsBuilder := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "Builder"})
+	stringsEqualFold := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "EqualFold"})
+	stringsNewReader := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "NewReader"})
+	stringsTrimSpace := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimSpace"})
+
+	g.P("func dorisNullableMapValue[M ~map[K]V, K comparable, V any](m M) any {")
+	g.P("\tif m == nil {")
+	g.P("\t\treturn nil")
+	g.P("\t}")
+	g.P("\treturn m")
+	g.P("}")
+	g.P()
+
+	g.P("func normalizeDorisMapJSON(s string) (string, error) {")
+	g.P("\ts = ", stringsTrimSpace, "(s)")
+	g.P("\tif len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {")
+	g.P("\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: invalid map literal %q\", s)")
+	g.P("\t}")
+	g.P("\tvar b ", stringsBuilder)
+	g.P("\tb.Grow(len(s) + 8)")
+	g.P("\tb.WriteByte('{')")
+	g.P("\ti := 1")
+	g.P("\texpectKey := true")
+	g.P("\tfor i < len(s) {")
+	g.P("\t\tfor i < len(s) && (s[i] == ' ' || s[i] == '\\t' || s[i] == '\\n' || s[i] == '\\r') {")
+	g.P("\t\t\ti++")
+	g.P("\t\t}")
+	g.P("\t\tif i >= len(s) {")
+	g.P("\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unterminated map literal %q\", s)")
+	g.P("\t\t}")
+	g.P("\t\tif s[i] == '}' {")
+	g.P("\t\t\tif !expectKey || b.Len() == 1 {")
+	g.P("\t\t\t\tb.WriteByte('}')")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t\tbreak")
+	g.P("\t\t\t}")
+	g.P("\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: trailing comma in map literal %q\", s)")
+	g.P("\t\t}")
+	g.P("\t\tif s[i] == '\"' {")
+	g.P("\t\t\tstart := i")
+	g.P("\t\t\ti++")
+	g.P("\t\t\tescaped := false")
+	g.P("\t\t\tclosed := false")
+	g.P("\t\t\tfor i < len(s) {")
+	g.P("\t\t\t\tch := s[i]")
+	g.P("\t\t\t\tif escaped {")
+	g.P("\t\t\t\t\tescaped = false")
+	g.P("\t\t\t\t} else if ch == '\\\\' {")
+	g.P("\t\t\t\t\tescaped = true")
+	g.P("\t\t\t\t} else if ch == '\"' {")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tclosed = true")
+	g.P("\t\t\t\t\tbreak")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif !closed {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unterminated string key in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.WriteString(s[start:i])")
+	g.P("\t\t} else if s[i] == '\\'' {")
+	g.P("\t\t\ti++")
+	g.P("\t\t\tvar keyBuf ", stringsBuilder)
+	g.P("\t\t\tclosed := false")
+	g.P("\t\t\tfor i < len(s) {")
+	g.P("\t\t\t\tch := s[i]")
+	g.P("\t\t\t\tif ch == '\\\\' && i+1 < len(s) {")
+	g.P("\t\t\t\t\tnext := s[i+1]")
+	g.P("\t\t\t\t\tswitch next {")
+	g.P("\t\t\t\t\tcase 'n':")
+	g.P("\t\t\t\t\t\tkeyBuf.WriteByte('\\n')")
+	g.P("\t\t\t\t\tcase 'r':")
+	g.P("\t\t\t\t\t\tkeyBuf.WriteByte('\\r')")
+	g.P("\t\t\t\t\tcase 't':")
+	g.P("\t\t\t\t\t\tkeyBuf.WriteByte('\\t')")
+	g.P("\t\t\t\t\tdefault:")
+	g.P("\t\t\t\t\t\tkeyBuf.WriteByte(next)")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti += 2")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == '\\'' {")
+	g.P("\t\t\t\t\tif i+1 < len(s) && s[i+1] == '\\'' {")
+	g.P("\t\t\t\t\t\tkeyBuf.WriteByte('\\'')")
+	g.P("\t\t\t\t\t\ti += 2")
+	g.P("\t\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tclosed = true")
+	g.P("\t\t\t\t\tbreak")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tkeyBuf.WriteByte(ch)")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif !closed {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unterminated single-quoted key in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tencKey, encErr := ", jsonMarshal, "(keyBuf.String())")
+	g.P("\t\t\tif encErr != nil {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: failed to encode map key: %w\", encErr)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.Write(encKey)")
+	g.P("\t\t} else {")
+	g.P("\t\t\tstart := i")
+	g.P("\t\t\tfor i < len(s) && s[i] != ':' && s[i] != ',' && s[i] != '}' && s[i] != '{' {")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t\tkeyTok := ", stringsTrimSpace, "(s[start:i])")
+	g.P("\t\t\tif keyTok == \"\" {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: empty map key in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif ", stringsEqualFold, "(keyTok, \"null\") {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: null map key is not supported in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tencKey, encErr := ", jsonMarshal, "(keyTok)")
+	g.P("\t\t\tif encErr != nil {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: failed to encode map key: %w\", encErr)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.Write(encKey)")
+	g.P("\t\t}")
+	g.P("\t\tfor i < len(s) && (s[i] == ' ' || s[i] == '\\t' || s[i] == '\\n' || s[i] == '\\r') {")
+	g.P("\t\t\ti++")
+	g.P("\t\t}")
+	g.P("\t\tif i >= len(s) || s[i] != ':' {")
+	g.P("\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: expected ':' after map key in %q\", s)")
+	g.P("\t\t}")
+	g.P("\t\tb.WriteByte(':')")
+	g.P("\t\ti++")
+	g.P("\t\tfor i < len(s) && (s[i] == ' ' || s[i] == '\\t' || s[i] == '\\n' || s[i] == '\\r') {")
+	g.P("\t\t\ti++")
+	g.P("\t\t}")
+	g.P("\t\tif i >= len(s) {")
+	g.P("\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: missing map value in %q\", s)")
+	g.P("\t\t}")
+	g.P("\t\tif s[i] == '\\'' {")
+	g.P("\t\t\ti++")
+	g.P("\t\t\tvar valBuf ", stringsBuilder)
+	g.P("\t\t\tclosed := false")
+	g.P("\t\t\tfor i < len(s) {")
+	g.P("\t\t\t\tch := s[i]")
+	g.P("\t\t\t\tif ch == '\\\\' && i+1 < len(s) {")
+	g.P("\t\t\t\t\tnext := s[i+1]")
+	g.P("\t\t\t\t\tswitch next {")
+	g.P("\t\t\t\t\tcase 'n':")
+	g.P("\t\t\t\t\t\tvalBuf.WriteByte('\\n')")
+	g.P("\t\t\t\t\tcase 'r':")
+	g.P("\t\t\t\t\t\tvalBuf.WriteByte('\\r')")
+	g.P("\t\t\t\t\tcase 't':")
+	g.P("\t\t\t\t\t\tvalBuf.WriteByte('\\t')")
+	g.P("\t\t\t\t\tdefault:")
+	g.P("\t\t\t\t\t\tvalBuf.WriteByte(next)")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti += 2")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == '\\'' {")
+	g.P("\t\t\t\t\tif i+1 < len(s) && s[i+1] == '\\'' {")
+	g.P("\t\t\t\t\t\tvalBuf.WriteByte('\\'')")
+	g.P("\t\t\t\t\t\ti += 2")
+	g.P("\t\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tclosed = true")
+	g.P("\t\t\t\t\tbreak")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tvalBuf.WriteByte(ch)")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif !closed {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unterminated single-quoted value in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tencVal, encErr := ", jsonMarshal, "(valBuf.String())")
+	g.P("\t\t\tif encErr != nil {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: failed to encode map value: %w\", encErr)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.Write(encVal)")
+	g.P("\t\t\tfor i < len(s) && (s[i] == ' ' || s[i] == '\\t' || s[i] == '\\n' || s[i] == '\\r') {")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t} else {")
+	g.P("\t\t\tvalStart := i")
+	g.P("\t\t\tvalDepth := 0")
+	g.P("\t\t\tinStr := false")
+	g.P("\t\t\tescaped := false")
+	g.P("\t\t\tfor i < len(s) {")
+	g.P("\t\t\t\tch := s[i]")
+	g.P("\t\t\t\tif inStr {")
+	g.P("\t\t\t\t\tif escaped {")
+	g.P("\t\t\t\t\t\tescaped = false")
+	g.P("\t\t\t\t\t} else if ch == '\\\\' {")
+	g.P("\t\t\t\t\t\tescaped = true")
+	g.P("\t\t\t\t\t} else if ch == '\"' {")
+	g.P("\t\t\t\t\t\tinStr = false")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == '\"' {")
+	g.P("\t\t\t\t\tinStr = true")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == '{' || ch == '[' {")
+	g.P("\t\t\t\t\tvalDepth++")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == ']' {")
+	g.P("\t\t\t\t\tif valDepth > 0 {")
+	g.P("\t\t\t\t\t\tvalDepth--")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == '}' {")
+	g.P("\t\t\t\t\tif valDepth == 0 {")
+	g.P("\t\t\t\t\t\tbreak")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t\tvalDepth--")
+	g.P("\t\t\t\t\ti++")
+	g.P("\t\t\t\t\tcontinue")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif ch == ',' && valDepth == 0 {")
+	g.P("\t\t\t\t\tbreak")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\ti++")
+	g.P("\t\t\t}")
+	g.P("\t\t\tvalSlice := ", stringsTrimSpace, "(s[valStart:i])")
+	g.P("\t\t\tif valSlice == \"\" {")
+	g.P("\t\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: empty map value in %q\", s)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.WriteString(valSlice)")
+	g.P("\t\t}")
+	g.P("\t\tif i >= len(s) {")
+	g.P("\t\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unterminated map literal %q\", s)")
+	g.P("\t\t}")
+	g.P("\t\tif s[i] == ',' {")
+	g.P("\t\t\tb.WriteByte(',')")
+	g.P("\t\t\ti++")
+	g.P("\t\t\texpectKey = true")
+	g.P("\t\t\tcontinue")
+	g.P("\t\t}")
+	g.P("\t\tif s[i] == '}' {")
+	g.P("\t\t\tb.WriteByte('}')")
+	g.P("\t\t\ti++")
+	g.P("\t\t\texpectKey = false")
+	g.P("\t\t\tbreak")
+	g.P("\t\t}")
+	g.P("\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: unexpected character %q in %q\", s[i], s)")
+	g.P("\t}")
+	g.P("\tif ", stringsTrimSpace, "(s[i:]) != \"\" {")
+	g.P("\t\treturn \"\", ", fmtErrorf, "(\"DorisMap.Scan: trailing characters in map literal %q\", s)")
+	g.P("\t}")
+	g.P("\treturn b.String(), nil")
+	g.P("}")
+	g.P()
+
+	g.P("func parseDorisMapKey[K comparable](rawKey string) (K, error) {")
+	g.P("\tvar out K")
+	g.P("\tswitch kp := any(&out).(type) {")
+	g.P("\tcase *string:")
+	g.P("\t\t*kp = rawKey")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *bool:")
+	g.P("\t\tv, err := ", strconvParseBool, "(rawKey)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid bool key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = v")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *int:")
+	g.P("\t\tv, err := ", strconvParseInt, "(rawKey, 10, 0)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid int key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = int(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *int8:")
+	g.P("\t\tv, err := ", strconvParseInt, "(rawKey, 10, 8)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid int8 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = int8(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *int16:")
+	g.P("\t\tv, err := ", strconvParseInt, "(rawKey, 10, 16)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid int16 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = int16(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *int32:")
+	g.P("\t\tv, err := ", strconvParseInt, "(rawKey, 10, 32)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid int32 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = int32(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *int64:")
+	g.P("\t\tv, err := ", strconvParseInt, "(rawKey, 10, 64)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid int64 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = v")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *uint:")
+	g.P("\t\tv, err := ", strconvParseUint, "(rawKey, 10, 0)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid uint key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = uint(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *uint8:")
+	g.P("\t\tv, err := ", strconvParseUint, "(rawKey, 10, 8)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid uint8 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = uint8(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *uint16:")
+	g.P("\t\tv, err := ", strconvParseUint, "(rawKey, 10, 16)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid uint16 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = uint16(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *uint32:")
+	g.P("\t\tv, err := ", strconvParseUint, "(rawKey, 10, 32)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid uint32 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = uint32(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *uint64:")
+	g.P("\t\tv, err := ", strconvParseUint, "(rawKey, 10, 64)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid uint64 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = v")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *float32:")
+	g.P("\t\tv, err := ", strconvParseFloat, "(rawKey, 32)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid float32 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = float32(v)")
+	g.P("\t\treturn out, nil")
+	g.P("\tcase *float64:")
+	g.P("\t\tv, err := ", strconvParseFloat, "(rawKey, 64)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid float64 key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\t*kp = v")
+	g.P("\t\treturn out, nil")
+	g.P("\tdefault:")
+	g.P("\t\tencKey, encErr := ", jsonMarshal, "(rawKey)")
+	g.P("\t\tif encErr != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid map key %q: %w\", rawKey, encErr)")
+	g.P("\t\t}")
+	g.P("\t\tif err := ", jsonUnmarshal, "(encKey, &out); err != nil {")
+	g.P("\t\t\treturn out, ", fmtErrorf, "(\"DorisMap.Scan: invalid map key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\treturn out, nil")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("// DorisMap represents an Apache Doris MAP<K, V> column, serializing as a JSON")
+	g.P("// object for driver.Valuer and parsing JSON objects in sql.Scanner.")
+	g.P("type DorisMap[K comparable, V any] map[K]V")
+	g.P()
+	g.P("// Value implements driver.Valuer.")
+	g.P("func (m DorisMap[K, V]) Value() (", driverValue, ", error) {")
+	g.P("\tif len(m) == 0 {")
+	g.P("\t\treturn \"{}\", nil")
+	g.P("\t}")
+	g.P("\tb, err := ", jsonMarshal, "(map[K]V(m))")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn nil, err")
+	g.P("\t}")
+	g.P("\treturn string(b), nil")
+	g.P("}")
+	g.P()
+	g.P("// Scan implements sql.Scanner.")
+	g.P("func (m *DorisMap[K, V]) Scan(src any) error {")
+	g.P("\tif src == nil {")
+	g.P("\t\t*m = nil")
+	g.P("\t\treturn nil")
+	g.P("\t}")
+	g.P("\tswitch v := src.(type) {")
+	g.P("\tcase DorisMap[K, V]:")
+	g.P("\t\tcp := make(DorisMap[K, V], len(v))")
+	g.P("\t\tfor k, val := range v {")
+	g.P("\t\t\tcp[k] = val")
+	g.P("\t\t}")
+	g.P("\t\t*m = cp")
+	g.P("\t\treturn nil")
+	g.P("\tcase map[K]V:")
+	g.P("\t\tcp := make(DorisMap[K, V], len(v))")
+	g.P("\t\tfor k, val := range v {")
+	g.P("\t\t\tcp[k] = val")
+	g.P("\t\t}")
+	g.P("\t\t*m = cp")
+	g.P("\t\treturn nil")
+	g.P("\t}")
+	g.P("\tvar s string")
+	g.P("\tswitch v := src.(type) {")
+	g.P("\tcase []byte:")
+	g.P("\t\ts = string(v)")
+	g.P("\tcase string:")
+	g.P("\t\ts = v")
+	g.P("\tdefault:")
+	g.P("\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: unsupported type %T\", src)")
+	g.P("\t}")
+	g.P("\ts = ", stringsTrimSpace, "(s)")
+	g.P("\tif s == \"\" || s == \"{}\" || s == \"null\" || s == \"NULL\" {")
+	g.P("\t\t*m = DorisMap[K, V]{}")
+	g.P("\t\treturn nil")
+	g.P("\t}")
+	g.P("\tnorm, err := normalizeDorisMapJSON(s)")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn err")
+	g.P("\t}")
+	g.P("\tdec := ", jsonNewDecoder, "(", stringsNewReader, "(norm))")
+	g.P("\tfirstTok, err := dec.Token()")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn err")
+	g.P("\t}")
+	g.P("\tif delim, ok := firstTok.(", jsonDelim, "); !ok || delim != '{' {")
+	g.P("\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: expected JSON object in %q\", s)")
+	g.P("\t}")
+	g.P("\tseenRaw := make(map[string]bool)")
+	g.P("\tout := make(map[K]V)")
+	g.P("\tfor dec.More() {")
+	g.P("\t\tkeyTok, err := dec.Token()")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn err")
+	g.P("\t\t}")
+	g.P("\t\trawKey, ok := keyTok.(string)")
+	g.P("\t\tif !ok {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: expected string key, got %T\", keyTok)")
+	g.P("\t\t}")
+	g.P("\t\tif seenRaw[rawKey] {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: duplicate map key %q\", rawKey)")
+	g.P("\t\t}")
+	g.P("\t\tseenRaw[rawKey] = true")
+	g.P("\t\tvar rawVal ", jsonRawMessage)
+	g.P("\t\tif err := dec.Decode(&rawVal); err != nil {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: invalid value for key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\ttrimmedVal := ", stringsTrimSpace, "(string(rawVal))")
+	g.P("\t\tif trimmedVal == \"\" || trimmedVal == \"null\" || trimmedVal == \"NULL\" {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: null value for key %q is not supported\", rawKey)")
+	g.P("\t\t}")
+	g.P("\t\ttypedKey, err := parseDorisMapKey[K](rawKey)")
+	g.P("\t\tif err != nil {")
+	g.P("\t\t\treturn err")
+	g.P("\t\t}")
+	g.P("\t\tif _, exists := out[typedKey]; exists {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: duplicate map key %q\", rawKey)")
+	g.P("\t\t}")
+	g.P("\t\tvar typedVal V")
+	g.P("\t\tif bp, isBool := any(&typedVal).(*bool); isBool {")
+	g.P("\t\t\tvar b bool")
+	g.P("\t\t\tif err := ", jsonUnmarshal, "(rawVal, &b); err == nil {")
+	g.P("\t\t\t\t*bp = b")
+	g.P("\t\t\t} else {")
+	g.P("\t\t\t\tvar num int")
+	g.P("\t\t\t\tif err2 := ", jsonUnmarshal, "(rawVal, &num); err2 != nil || (num != 0 && num != 1) {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: invalid bool value for key %q: %w\", rawKey, err)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\t*bp = num == 1")
+	g.P("\t\t\t}")
+	g.P("\t\t} else if err := ", jsonUnmarshal, "(rawVal, &typedVal); err != nil {")
+	g.P("\t\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: invalid value for key %q: %w\", rawKey, err)")
+	g.P("\t\t}")
+	g.P("\t\tout[typedKey] = typedVal")
+	g.P("\t}")
+	g.P("\tendTok, err := dec.Token()")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn err")
+	g.P("\t}")
+	g.P("\tif endDelim, ok := endTok.(", jsonDelim, "); !ok || endDelim != '}' {")
+	g.P("\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: expected closing '}' in %q\", s)")
+	g.P("\t}")
+	g.P("\tif _, err := dec.Token(); err != ", ioEOF, " {")
+	g.P("\t\treturn ", fmtErrorf, "(\"DorisMap.Scan: trailing JSON content in %q\", s)")
+	g.P("\t}")
+	g.P("\t*m = DorisMap[K, V](out)")
+	g.P("\treturn nil")
+	g.P("}")
+	g.P()
+}
+
 // emitDorisDateHelpers emits parseDorisDateToProto and formatProtoDateToDoris
 // once per Go package when google.type.Date is used.
 func emitDorisDateHelpers(g *protogen.GeneratedFile, dateGoIdent protogen.GoIdent) {
@@ -5239,6 +6200,9 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	g.P("\t\tTableName:            ", fmt.Sprintf("%q", d.TableName), ",")
 	g.P("\t\tMessageName:          ", fmt.Sprintf("%q", d.MessageName), ",")
 	g.P("\t\tDatabaseScope:        ", fmt.Sprintf("%q", d.DatabaseScope), ",")
+	if d.DatabaseName != "" {
+		g.P("\t\tDatabaseName:         ", fmt.Sprintf("%q", d.DatabaseName), ",")
+	}
 	g.P("\t\tSyncTier:             ", fmt.Sprintf("%q", d.SyncTier), ",")
 	g.P("\t\tUniqueKeyColumns:     ", formatGoStringSliceLiteral(d.UniqueKeyColumns), ",")
 	g.P("\t\tPartitionByColumns:   ", formatGoStringSliceLiteral(d.PartitionByColumns), ",")
@@ -5255,6 +6219,17 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	g.P("\t\tIcebergCatalog:       ", fmt.Sprintf("%q", d.IcebergCatalog), ",")
 	g.P("\t\tWriterService:        ", fmt.Sprintf("%q", d.WriterService), ",")
 	g.P("\t\tReaderServices:       ", formatGoStringSliceLiteral(d.ReaderServices), ",")
+	if d.Buckets > 0 {
+		g.P("\t\tBuckets:                  ", d.Buckets, ",")
+	}
+	if d.DynamicPartitionTimeUnit != "" {
+		g.P("\t\tDynamicPartitionTimeUnit: ", fmt.Sprintf("%q", d.DynamicPartitionTimeUnit), ",")
+		g.P("\t\tDynamicPartitionStart:    ", d.DynamicPartitionStart, ",")
+		g.P("\t\tDynamicPartitionEnd:      ", d.DynamicPartitionEnd, ",")
+		if d.DynamicPartitionPrefix != "" {
+			g.P("\t\tDynamicPartitionPrefix:   ", fmt.Sprintf("%q", d.DynamicPartitionPrefix), ",")
+		}
+	}
 	g.P("\t\tColumns: []DorisColumnDescriptor{")
 	for _, c := range d.Columns {
 		g.P("\t\t\t{")
@@ -5324,6 +6299,12 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 		switch {
 		case c.ArrayKind == "struct":
 			emitDorisStructValueClosure(g, c)
+		case c.IsMap:
+			if c.ColDesc.Nullable {
+				g.P("\t\tdorisNullableMapValue(r.", c.GoFieldName, "),")
+			} else {
+				g.P("\t\tr.", c.GoFieldName, ",")
+			}
 		case c.isArray():
 			if c.ColDesc.Nullable {
 				g.P("\t\tdorisNullableArrayValue(r.", c.GoFieldName, "),")
@@ -5412,7 +6393,7 @@ func emitDorisScanRow(g *protogen.GeneratedFile, tbl *dorisTableIR, structName s
 		switch {
 		case c.ArrayKind == "struct":
 			g.P("\tvar ", varName, " any")
-		case c.isArray():
+		case c.isArray() || c.IsMap:
 			g.P("\tvar ", varName, " ", c.GoFieldType)
 		case c.IsTimestamp || c.IsDate || c.IsUint64:
 			g.P("\tvar ", varName, " any")
@@ -5442,6 +6423,8 @@ func emitDorisScanRow(g *protogen.GeneratedFile, tbl *dorisTableIR, structName s
 		switch {
 		case c.ArrayKind == "struct":
 			emitDorisStructScanBlock(g, c, varName)
+		case c.IsMap:
+			g.P("\tr.", c.GoFieldName, " = ", varName)
 		case c.isArray():
 			if c.ArrayKind == "int64" && goType(c.Field.Desc.Kind()) == "uint32" {
 				fmtErrorf := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "fmt", GoName: "Errorf"})
@@ -5768,6 +6751,14 @@ func emitDorisColumnToProto(g *protogen.GeneratedFile, c *dorisColumnIR, targetV
 		g.P("\t\t", targetVar, ".", protoField, " = make([]bool, len(r.", c.GoFieldName, "))")
 		g.P("\t\tcopy(", targetVar, ".", protoField, ", r.", c.GoFieldName, ")")
 		g.P("\t}")
+	case c.IsMap:
+		g.P("\tif ", arrayCond, " {")
+		markSet("\t\t")
+		g.P("\t\t", targetVar, ".", protoField, " = make(map[", c.MapKeyGoType, "]", c.MapValGoType, ", len(r.", c.GoFieldName, "))")
+		g.P("\t\tfor k, v := range r.", c.GoFieldName, " {")
+		g.P("\t\t\t", targetVar, ".", protoField, "[k] = v")
+		g.P("\t\t}")
+		g.P("\t}")
 	case c.IsTimestamp:
 		tsNew := g.QualifiedGoIdent(protogen.GoIdent{
 			GoImportPath: "google.golang.org/protobuf/types/known/timestamppb",
@@ -6019,6 +7010,13 @@ func emitDorisColumnFromProto(g *protogen.GeneratedFile, c *dorisColumnIR, srcVa
 		g.P(indent, "if src := ", srcVar, ".Get", protoField, "(); ", arraySrcCond, " {")
 		g.P(indent, "\tr.", c.GoFieldName, " = make(DorisBoolArray, len(src))")
 		g.P(indent, "\tcopy(r.", c.GoFieldName, ", src)")
+		g.P(indent, "}")
+	case c.IsMap:
+		g.P(indent, "if src := ", srcVar, ".Get", protoField, "(); ", arraySrcCond, " {")
+		g.P(indent, "\tr.", c.GoFieldName, " = make(", c.GoFieldType, ", len(src))")
+		g.P(indent, "\tfor k, v := range src {")
+		g.P(indent, "\t\tr.", c.GoFieldName, "[k] = v")
+		g.P(indent, "\t}")
 		g.P(indent, "}")
 	case c.IsTimestamp:
 		g.P(indent, "if ts := ", srcVar, ".Get", protoField, "(); ts != nil {")
