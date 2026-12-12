@@ -118,6 +118,7 @@ type DorisTableDescriptor struct {
 	ReaderServices           []string
 	Buckets                  int
 	AutoBuckets              bool
+	DynamicPartitionDisabled bool
 	DynamicPartitionTimeUnit string
 	DynamicPartitionStart    int32
 	DynamicPartitionEnd      int32
@@ -507,6 +508,17 @@ func sanitizeDorisTenantSlug(tenantSlug string) (string, bool) {
 	return slug, true
 }
 
+// isReservedGlobalPlatformDatabaseName reports whether dbName collides with a
+// fixed scope schema or tenant_<slug> pattern during HCL/DDL round-trips.
+func isReservedGlobalPlatformDatabaseName(dbName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dbName))
+	switch lower {
+	case "telemetry", "audit", "terminology", "terminology_rag":
+		return true
+	}
+	return strings.HasPrefix(lower, "tenant_")
+}
+
 // validateDescriptorIdentifiers verifies that all table, column, index, default value,
 // and type strings in t are safe for SQL DDL emission and that all referenced columns exist.
 func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
@@ -514,7 +526,7 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 		return false
 	}
 	dbName := strings.TrimSpace(t.DatabaseName)
-	if t.DatabaseScope == "GLOBAL_PLATFORM" && dbName == "" {
+	if t.DatabaseScope == "GLOBAL_PLATFORM" && (dbName == "" || isReservedGlobalPlatformDatabaseName(dbName)) {
 		return false
 	}
 	if dbName != "" && !isValidSQLIdentifier(dbName) {
@@ -995,8 +1007,12 @@ func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescripto
 	if dynPrefix == "" {
 		dynPrefix = "p"
 	}
+	enableVal := "true"
+	if t.DynamicPartitionDisabled {
+		enableVal = "false"
+	}
 	props = append(props,
-		`    "dynamic_partition.enable" = "true"`,
+		fmt.Sprintf(`    "dynamic_partition.enable" = %q`, enableVal),
 		fmt.Sprintf(`    "dynamic_partition.time_unit" = %q`, dynUnit),
 		fmt.Sprintf(`    "dynamic_partition.start" = "%d"`, t.DynamicPartitionStart),
 		fmt.Sprintf(`    "dynamic_partition.end" = "%d"`, t.DynamicPartitionEnd),

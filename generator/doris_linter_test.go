@@ -865,3 +865,61 @@ func strconvItoaTest(n int) string {
 	b.Write(digits[i:])
 	return b.String()
 }
+
+func TestBuildDorisAlterTableSQL_DynamicPartitionChanges(t *testing.T) {
+	base := DorisTableDescriptor{
+		TableName:                "llm_spans",
+		DatabaseScope:            "GLOBAL_PLATFORM",
+		DatabaseName:             "candela",
+		SyncTier:                 "INTERNAL_ONLY",
+		UniqueKeyColumns:         []string{"span_date", "span_id"},
+		PartitionByColumns:       []string{"span_date"},
+		DistributedByColumn:      "span_id",
+		DynamicPartitionTimeUnit: "DAY",
+		DynamicPartitionStart:    -30,
+		DynamicPartitionEnd:      3,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "span_date", DorisType: "DATEV2", Nullable: false, IsUniqueKey: true, IsPartitionKey: true},
+			{ColumnName: "span_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+		},
+	}
+
+	// 1. Identical descriptors (including empty prefix vs default "p") are a no-op.
+	sameDefaultPrefix := base
+	sameDefaultPrefix.DynamicPartitionPrefix = "p"
+	if stmts, err := base.BuildDorisAlterTableSQL(sameDefaultPrefix, ""); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected no-op when dynamic_partition settings are equivalent, got (%v, %v)", stmts, err)
+	}
+	if stmts, err := base.BuildStarRocksAlterTableSQL(sameDefaultPrefix, ""); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected no-op for StarRocks when dynamic_partition settings are equivalent, got (%v, %v)", stmts, err)
+	}
+
+	// 2. Changing DynamicPartitionEnd 3 -> 7 emits ALTER TABLE ... SET ("dynamic_partition.end" = "7");
+	endChanged := base
+	endChanged.DynamicPartitionEnd = 7
+	wantEnd := []string{`ALTER TABLE internal.candela.llm_spans SET ("dynamic_partition.end" = "7");`}
+	if stmts, err := base.BuildDorisAlterTableSQL(endChanged, ""); err != nil || !reflect.DeepEqual(stmts, wantEnd) {
+		t.Fatalf("Doris DynamicPartitionEnd 3->7 mismatch: got (%v, %v), want %v", stmts, err, wantEnd)
+	}
+	if stmts, err := base.BuildStarRocksAlterTableSQL(endChanged, ""); err != nil || !reflect.DeepEqual(stmts, wantEnd) {
+		t.Fatalf("StarRocks DynamicPartitionEnd 3->7 mismatch: got (%v, %v), want %v", stmts, err, wantEnd)
+	}
+
+	// 3. Disabling dynamic partitioning + changing start emits both changed fields.
+	disabled := base
+	disabled.DynamicPartitionDisabled = true
+	disabled.DynamicPartitionStart = -60
+	wantDisabled := []string{`ALTER TABLE internal.candela.llm_spans SET ("dynamic_partition.enable" = "false", "dynamic_partition.start" = "-60");`}
+	if stmts, err := base.BuildDorisAlterTableSQL(disabled, ""); err != nil || !reflect.DeepEqual(stmts, wantDisabled) {
+		t.Fatalf("Doris disable dynamic_partition mismatch: got (%v, %v), want %v", stmts, err, wantDisabled)
+	}
+
+	// 4. Re-enabling dynamic partitioning emits enable = "true".
+	reEnabled := disabled
+	reEnabled.DynamicPartitionDisabled = false
+	wantEnabled := []string{`ALTER TABLE internal.candela.llm_spans SET ("dynamic_partition.enable" = "true", "dynamic_partition.start" = "-30");`}
+	if stmts, err := disabled.BuildDorisAlterTableSQL(base, ""); err != nil || !reflect.DeepEqual(stmts, wantEnabled) {
+		t.Fatalf("Doris enable dynamic_partition mismatch: got (%v, %v), want %v", stmts, err, wantEnabled)
+	}
+	_ = reEnabled
+}

@@ -495,7 +495,11 @@ func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDe
 	if dynPrefix == "" {
 		dynPrefix = "p"
 	}
-	b.WriteString("    \"dynamic_partition.enable\" = \"true\"\n")
+	enableVal := "true"
+	if t.DynamicPartitionDisabled {
+		enableVal = "false"
+	}
+	fmt.Fprintf(b, "    \"dynamic_partition.enable\" = %q\n", enableVal)
 	fmt.Fprintf(b, "    \"dynamic_partition.time_unit\" = %q\n", dynUnit)
 	fmt.Fprintf(b, "    \"dynamic_partition.start\" = \"%d\"\n", t.DynamicPartitionStart)
 	fmt.Fprintf(b, "    \"dynamic_partition.end\" = \"%d\"\n", t.DynamicPartitionEnd)
@@ -1234,6 +1238,9 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 				case strings.HasPrefix(rawSchema, "tenant_"):
 					desc.DatabaseScope = "TENANT"
 				case rawSchema != "" && !strings.Contains(rawSchema, "${"):
+					if isReservedGlobalPlatformDatabaseName(rawSchema) {
+						return desc, fmt.Errorf("reserved database_name %q cannot be used with GLOBAL_PLATFORM scope", rawSchema)
+					}
 					desc.DatabaseScope = "GLOBAL_PLATFORM"
 					desc.DatabaseName = rawSchema
 				default:
@@ -1549,6 +1556,8 @@ func applyDorisAtlasSubBlock(
 		if err != nil {
 			return fmt.Errorf("properties: %w", err)
 		}
+		var hasDynEnable bool
+		var dynEnableRaw string
 		for k, rawV := range kv {
 			v := unquoteHCLString(rawV)
 			switch k {
@@ -1579,6 +1588,9 @@ func applyDorisAtlasSubBlock(
 				desc.BloomFilterColumns = dedupDorisColumnList(bfs)
 			case "sync_tier":
 				desc.SyncTier = normalizeSyncTier(v)
+			case "dynamic_partition.enable":
+				hasDynEnable = true
+				dynEnableRaw = strings.TrimSpace(v)
 			case "dynamic_partition.time_unit":
 				desc.DynamicPartitionTimeUnit = strings.ToUpper(strings.TrimSpace(v))
 			case "dynamic_partition.start":
@@ -1591,6 +1603,13 @@ func applyDorisAtlasSubBlock(
 				}
 			case "dynamic_partition.prefix":
 				desc.DynamicPartitionPrefix = strings.TrimSpace(v)
+			}
+		}
+		if hasDynEnable {
+			if strings.EqualFold(dynEnableRaw, "false") && desc.DynamicPartitionTimeUnit != "" {
+				desc.DynamicPartitionDisabled = true
+			} else if strings.EqualFold(dynEnableRaw, "true") {
+				desc.DynamicPartitionDisabled = false
 			}
 		}
 		return nil
@@ -2259,7 +2278,11 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\tif dynPrefix == \"\" {")
 	g.P("\t\tdynPrefix = \"p\"")
 	g.P("\t}")
-	g.P("\tb.WriteString(\"    \\\"dynamic_partition.enable\\\" = \\\"true\\\"\\n\")")
+	g.P("\tenableVal := \"true\"")
+	g.P("\tif t.DynamicPartitionDisabled {")
+	g.P("\t\tenableVal = \"false\"")
+	g.P("\t}")
+	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.enable\\\" = %q\\n\", enableVal))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.time_unit\\\" = %q\\n\", dynUnit))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.start\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionStart))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.end\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionEnd))")
@@ -2997,6 +3020,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\tcase ", stringsHasPrefix, "(rawSchema, \"tenant_\"):")
 	g.P("\t\t\t\t\tdesc.DatabaseScope = \"TENANT\"")
 	g.P("\t\t\t\tcase rawSchema != \"\" && !", stringsContains, "(rawSchema, \"${\"):")
+	g.P("\t\t\t\t\tif isReservedDorisGlobalPlatformDatabaseName(rawSchema) {")
+	g.P("\t\t\t\t\t\treturn desc, ", fmtErrorf, "(\"reserved database_name %q cannot be used with GLOBAL_PLATFORM scope\", rawSchema)")
+	g.P("\t\t\t\t\t}")
 	g.P("\t\t\t\t\tdesc.DatabaseScope = \"GLOBAL_PLATFORM\"")
 	g.P("\t\t\t\t\tdesc.DatabaseName = rawSchema")
 	g.P("\t\t\t\tdefault:")
@@ -3285,6 +3311,8 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tif err != nil {")
 	g.P("\t\t\treturn ", fmtErrorf, "(\"properties: %w\", err)")
 	g.P("\t\t}")
+	g.P("\t\tvar hasDynEnable bool")
+	g.P("\t\tvar dynEnableRaw string")
 	g.P("\t\tfor k, rawV := range kv {")
 	g.P("\t\t\tv := unquoteHCLString(rawV)")
 	g.P("\t\t\tswitch k {")
@@ -3320,6 +3348,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t\ts = \"\"")
 	g.P("\t\t\t\t}")
 	g.P("\t\t\t\tdesc.SyncTier = s")
+	g.P("\t\t\tcase \"dynamic_partition.enable\":")
+	g.P("\t\t\t\thasDynEnable = true")
+	g.P("\t\t\t\tdynEnableRaw = ", stringsTrimSpace, "(v)")
 	g.P("\t\t\tcase \"dynamic_partition.time_unit\":")
 	g.P("\t\t\t\tdesc.DynamicPartitionTimeUnit = ", stringsToUpper, "(", stringsTrimSpace, "(v))")
 	g.P("\t\t\tcase \"dynamic_partition.start\":")
@@ -3332,6 +3363,13 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t}")
 	g.P("\t\t\tcase \"dynamic_partition.prefix\":")
 	g.P("\t\t\t\tdesc.DynamicPartitionPrefix = ", stringsTrimSpace, "(v)")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\tif hasDynEnable {")
+	g.P("\t\t\tif ", stringsEqualFold, "(dynEnableRaw, \"false\") && desc.DynamicPartitionTimeUnit != \"\" {")
+	g.P("\t\t\t\tdesc.DynamicPartitionDisabled = true")
+	g.P("\t\t\t} else if ", stringsEqualFold, "(dynEnableRaw, \"true\") {")
+	g.P("\t\t\t\tdesc.DynamicPartitionDisabled = false")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\treturn nil")

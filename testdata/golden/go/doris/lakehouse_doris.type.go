@@ -581,6 +581,342 @@ func (a *DorisBoolArray) Scan(src any) error {
 	}
 }
 
+func normalizeDorisMapJSON(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return "", fmt.Errorf("DorisMap.Scan: invalid map literal %q", s)
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteByte('{')
+	i := 1
+	expectKey := true
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) {
+			return "", fmt.Errorf("DorisMap.Scan: unterminated map literal %q", s)
+		}
+		if s[i] == '}' {
+			if !expectKey || b.Len() == 1 {
+				b.WriteByte('}')
+				i++
+				break
+			}
+			return "", fmt.Errorf("DorisMap.Scan: trailing comma in map literal %q", s)
+		}
+		if s[i] == '"' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < len(s) {
+				ch := s[i]
+				if escaped {
+					escaped = false
+				} else if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("DorisMap.Scan: unterminated string key in %q", s)
+			}
+			b.WriteString(s[start:i])
+		} else if s[i] == '\'' {
+			i++
+			var keyBuf strings.Builder
+			closed := false
+			for i < len(s) {
+				ch := s[i]
+				if ch == '\\' && i+1 < len(s) {
+					next := s[i+1]
+					switch next {
+					case 'n':
+						keyBuf.WriteByte('\n')
+					case 'r':
+						keyBuf.WriteByte('\r')
+					case 't':
+						keyBuf.WriteByte('\t')
+					default:
+						keyBuf.WriteByte(next)
+					}
+					i += 2
+					continue
+				}
+				if ch == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						keyBuf.WriteByte('\'')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				keyBuf.WriteByte(ch)
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("DorisMap.Scan: unterminated single-quoted key in %q", s)
+			}
+			b.WriteString(strconv.Quote(keyBuf.String()))
+		} else {
+			start := i
+			for i < len(s) && s[i] != ':' && s[i] != ',' && s[i] != '}' && s[i] != '{' {
+				i++
+			}
+			keyTok := strings.TrimSpace(s[start:i])
+			if keyTok == "" {
+				return "", fmt.Errorf("DorisMap.Scan: empty map key in %q", s)
+			}
+			if strings.EqualFold(keyTok, "null") {
+				return "", fmt.Errorf("DorisMap.Scan: null map key is not supported in %q", s)
+			}
+			b.WriteString(strconv.Quote(keyTok))
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) || s[i] != ':' {
+			return "", fmt.Errorf("DorisMap.Scan: expected ':' after map key in %q", s)
+		}
+		b.WriteByte(':')
+		i++
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) {
+			return "", fmt.Errorf("DorisMap.Scan: missing map value in %q", s)
+		}
+		if s[i] == '\'' {
+			i++
+			var valBuf strings.Builder
+			closed := false
+			for i < len(s) {
+				ch := s[i]
+				if ch == '\\' && i+1 < len(s) {
+					next := s[i+1]
+					switch next {
+					case 'n':
+						valBuf.WriteByte('\n')
+					case 'r':
+						valBuf.WriteByte('\r')
+					case 't':
+						valBuf.WriteByte('\t')
+					default:
+						valBuf.WriteByte(next)
+					}
+					i += 2
+					continue
+				}
+				if ch == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						valBuf.WriteByte('\'')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				valBuf.WriteByte(ch)
+				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("DorisMap.Scan: unterminated single-quoted value in %q", s)
+			}
+			b.WriteString(strconv.Quote(valBuf.String()))
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+				i++
+			}
+		} else {
+			valStart := i
+			valDepth := 0
+			inStr := false
+			escaped := false
+			for i < len(s) {
+				ch := s[i]
+				if inStr {
+					if escaped {
+						escaped = false
+					} else if ch == '\\' {
+						escaped = true
+					} else if ch == '"' {
+						inStr = false
+					}
+					i++
+					continue
+				}
+				if ch == '"' {
+					inStr = true
+					i++
+					continue
+				}
+				if ch == '{' || ch == '[' {
+					valDepth++
+					i++
+					continue
+				}
+				if ch == ']' {
+					if valDepth > 0 {
+						valDepth--
+					}
+					i++
+					continue
+				}
+				if ch == '}' {
+					if valDepth == 0 {
+						break
+					}
+					valDepth--
+					i++
+					continue
+				}
+				if ch == ',' && valDepth == 0 {
+					break
+				}
+				i++
+			}
+			valSlice := strings.TrimSpace(s[valStart:i])
+			if valSlice == "" {
+				return "", fmt.Errorf("DorisMap.Scan: empty map value in %q", s)
+			}
+			b.WriteString(valSlice)
+		}
+		if i >= len(s) {
+			return "", fmt.Errorf("DorisMap.Scan: unterminated map literal %q", s)
+		}
+		if s[i] == ',' {
+			b.WriteByte(',')
+			i++
+			expectKey = true
+			continue
+		}
+		if s[i] == '}' {
+			b.WriteByte('}')
+			i++
+			expectKey = false
+			break
+		}
+		return "", fmt.Errorf("DorisMap.Scan: unexpected character %q in %q", s[i], s)
+	}
+	if strings.TrimSpace(s[i:]) != "" {
+		return "", fmt.Errorf("DorisMap.Scan: trailing characters in map literal %q", s)
+	}
+	return b.String(), nil
+}
+
+func parseDorisMapKey[K comparable](rawKey string) (K, error) {
+	var out K
+	switch kp := any(&out).(type) {
+	case *string:
+		*kp = rawKey
+		return out, nil
+	case *bool:
+		v, err := strconv.ParseBool(rawKey)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid bool key %q: %w", rawKey, err)
+		}
+		*kp = v
+		return out, nil
+	case *int:
+		v, err := strconv.ParseInt(rawKey, 10, 0)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid int key %q: %w", rawKey, err)
+		}
+		*kp = int(v)
+		return out, nil
+	case *int8:
+		v, err := strconv.ParseInt(rawKey, 10, 8)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid int8 key %q: %w", rawKey, err)
+		}
+		*kp = int8(v)
+		return out, nil
+	case *int16:
+		v, err := strconv.ParseInt(rawKey, 10, 16)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid int16 key %q: %w", rawKey, err)
+		}
+		*kp = int16(v)
+		return out, nil
+	case *int32:
+		v, err := strconv.ParseInt(rawKey, 10, 32)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid int32 key %q: %w", rawKey, err)
+		}
+		*kp = int32(v)
+		return out, nil
+	case *int64:
+		v, err := strconv.ParseInt(rawKey, 10, 64)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid int64 key %q: %w", rawKey, err)
+		}
+		*kp = v
+		return out, nil
+	case *uint:
+		v, err := strconv.ParseUint(rawKey, 10, 0)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid uint key %q: %w", rawKey, err)
+		}
+		*kp = uint(v)
+		return out, nil
+	case *uint8:
+		v, err := strconv.ParseUint(rawKey, 10, 8)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid uint8 key %q: %w", rawKey, err)
+		}
+		*kp = uint8(v)
+		return out, nil
+	case *uint16:
+		v, err := strconv.ParseUint(rawKey, 10, 16)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid uint16 key %q: %w", rawKey, err)
+		}
+		*kp = uint16(v)
+		return out, nil
+	case *uint32:
+		v, err := strconv.ParseUint(rawKey, 10, 32)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid uint32 key %q: %w", rawKey, err)
+		}
+		*kp = uint32(v)
+		return out, nil
+	case *uint64:
+		v, err := strconv.ParseUint(rawKey, 10, 64)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid uint64 key %q: %w", rawKey, err)
+		}
+		*kp = v
+		return out, nil
+	case *float32:
+		v, err := strconv.ParseFloat(rawKey, 32)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid float32 key %q: %w", rawKey, err)
+		}
+		*kp = float32(v)
+		return out, nil
+	case *float64:
+		v, err := strconv.ParseFloat(rawKey, 64)
+		if err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid float64 key %q: %w", rawKey, err)
+		}
+		*kp = v
+		return out, nil
+	default:
+		if err := json.Unmarshal([]byte(strconv.Quote(rawKey)), &out); err != nil {
+			return out, fmt.Errorf("DorisMap.Scan: invalid map key %q: %w", rawKey, err)
+		}
+		return out, nil
+	}
+}
+
 // DorisMap represents an Apache Doris MAP<K, V> column, serializing as a JSON
 // object for driver.Valuer and parsing JSON objects in sql.Scanner.
 type DorisMap[K comparable, V any] map[K]V
@@ -633,12 +969,29 @@ func (m *DorisMap[K, V]) Scan(src any) error {
 		*m = DorisMap[K, V]{}
 		return nil
 	}
-	var out map[K]V
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
+	norm, err := normalizeDorisMapJSON(s)
+	if err != nil {
 		return err
 	}
-	if out == nil {
-		out = make(map[K]V)
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(norm), &rawMap); err != nil {
+		return err
+	}
+	out := make(map[K]V, len(rawMap))
+	for rawKey, rawVal := range rawMap {
+		trimmedVal := strings.TrimSpace(string(rawVal))
+		if trimmedVal == "" || trimmedVal == "null" || trimmedVal == "NULL" {
+			return fmt.Errorf("DorisMap.Scan: null value for key %q is not supported", rawKey)
+		}
+		typedKey, err := parseDorisMapKey[K](rawKey)
+		if err != nil {
+			return err
+		}
+		var typedVal V
+		if err := json.Unmarshal(rawVal, &typedVal); err != nil {
+			return fmt.Errorf("DorisMap.Scan: invalid value for key %q: %w", rawKey, err)
+		}
+		out[typedKey] = typedVal
 	}
 	*m = DorisMap[K, V](out)
 	return nil
@@ -753,6 +1106,7 @@ type DorisTableDescriptor struct {
 	ReaderServices           []string
 	Buckets                  int
 	AutoBuckets              bool
+	DynamicPartitionDisabled bool
 	DynamicPartitionTimeUnit string
 	DynamicPartitionStart    int32
 	DynamicPartitionEnd      int32
@@ -1018,12 +1372,21 @@ func reorderDorisDescriptorColumns(cols []DorisColumnDescriptor, uks, dupKeys []
 	return reordered
 }
 
+func isReservedDorisGlobalPlatformDatabaseName(dbName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dbName))
+	switch lower {
+	case "telemetry", "audit", "terminology", "terminology_rag":
+		return true
+	}
+	return strings.HasPrefix(lower, "tenant_")
+}
+
 func validateDorisDescriptor(t DorisTableDescriptor) bool {
 	if !isValidDorisSQLIdentifier(t.TableName) || !isValidDorisDatabaseScope(t.DatabaseScope) || !isValidDorisSyncTier(t.SyncTier) {
 		return false
 	}
 	dbName := strings.TrimSpace(t.DatabaseName)
-	if t.DatabaseScope == "GLOBAL_PLATFORM" && dbName == "" {
+	if t.DatabaseScope == "GLOBAL_PLATFORM" && (dbName == "" || isReservedDorisGlobalPlatformDatabaseName(dbName)) {
 		return false
 	}
 	if dbName != "" && !isValidDorisSQLIdentifier(dbName) {
@@ -1760,8 +2123,12 @@ func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescripto
 	if dynPrefix == "" {
 		dynPrefix = "p"
 	}
+	enableVal := "true"
+	if t.DynamicPartitionDisabled {
+		enableVal = "false"
+	}
 	props = append(props,
-		`    "dynamic_partition.enable" = "true"`,
+		fmt.Sprintf(`    "dynamic_partition.enable" = %q`, enableVal),
 		fmt.Sprintf(`    "dynamic_partition.time_unit" = %q`, dynUnit),
 		fmt.Sprintf(`    "dynamic_partition.start" = "%d"`, t.DynamicPartitionStart),
 		fmt.Sprintf(`    "dynamic_partition.end" = "%d"`, t.DynamicPartitionEnd),
@@ -2530,7 +2897,11 @@ func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDe
 	if dynPrefix == "" {
 		dynPrefix = "p"
 	}
-	b.WriteString("    \"dynamic_partition.enable\" = \"true\"\n")
+	enableVal := "true"
+	if t.DynamicPartitionDisabled {
+		enableVal = "false"
+	}
+	b.WriteString(fmt.Sprintf("    \"dynamic_partition.enable\" = %q\n", enableVal))
 	b.WriteString(fmt.Sprintf("    \"dynamic_partition.time_unit\" = %q\n", dynUnit))
 	b.WriteString(fmt.Sprintf("    \"dynamic_partition.start\" = \"%d\"\n", t.DynamicPartitionStart))
 	b.WriteString(fmt.Sprintf("    \"dynamic_partition.end\" = \"%d\"\n", t.DynamicPartitionEnd))
@@ -3255,6 +3626,9 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 				case strings.HasPrefix(rawSchema, "tenant_"):
 					desc.DatabaseScope = "TENANT"
 				case rawSchema != "" && !strings.Contains(rawSchema, "${"):
+					if isReservedDorisGlobalPlatformDatabaseName(rawSchema) {
+						return desc, fmt.Errorf("reserved database_name %q cannot be used with GLOBAL_PLATFORM scope", rawSchema)
+					}
 					desc.DatabaseScope = "GLOBAL_PLATFORM"
 					desc.DatabaseName = rawSchema
 				default:
@@ -3542,6 +3916,8 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 		if err != nil {
 			return fmt.Errorf("properties: %w", err)
 		}
+		var hasDynEnable bool
+		var dynEnableRaw string
 		for k, rawV := range kv {
 			v := unquoteHCLString(rawV)
 			switch k {
@@ -3577,6 +3953,9 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 					s = ""
 				}
 				desc.SyncTier = s
+			case "dynamic_partition.enable":
+				hasDynEnable = true
+				dynEnableRaw = strings.TrimSpace(v)
 			case "dynamic_partition.time_unit":
 				desc.DynamicPartitionTimeUnit = strings.ToUpper(strings.TrimSpace(v))
 			case "dynamic_partition.start":
@@ -3589,6 +3968,13 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 				}
 			case "dynamic_partition.prefix":
 				desc.DynamicPartitionPrefix = strings.TrimSpace(v)
+			}
+		}
+		if hasDynEnable {
+			if strings.EqualFold(dynEnableRaw, "false") && desc.DynamicPartitionTimeUnit != "" {
+				desc.DynamicPartitionDisabled = true
+			} else if strings.EqualFold(dynEnableRaw, "true") {
+				desc.DynamicPartitionDisabled = false
 			}
 		}
 		return nil
@@ -4109,6 +4495,9 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
 	}
+	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
 }
 
@@ -4173,7 +4562,71 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
 	}
+	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
+}
+
+func effectiveDorisDynamicPartitionPrefix(t DorisTableDescriptor) string {
+	if strings.TrimSpace(t.DynamicPartitionTimeUnit) == "" {
+		return ""
+	}
+	p := strings.TrimSpace(t.DynamicPartitionPrefix)
+	if p == "" {
+		return "p"
+	}
+	return p
+}
+
+func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string) string {
+	beforeUnit := strings.ToUpper(strings.TrimSpace(before.DynamicPartitionTimeUnit))
+	afterUnit := strings.ToUpper(strings.TrimSpace(after.DynamicPartitionTimeUnit))
+	if beforeUnit == "" && afterUnit == "" {
+		return ""
+	}
+	var props []string
+	if beforeUnit == "" && afterUnit != "" {
+		enableVal := "true"
+		if after.DynamicPartitionDisabled {
+			enableVal = "false"
+		}
+		props = append(props,
+			fmt.Sprintf(`"dynamic_partition.enable" = %q`, enableVal),
+			fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit),
+			fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart),
+			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
+			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
+		)
+	} else if beforeUnit != "" && afterUnit == "" {
+		if !before.DynamicPartitionDisabled {
+			props = append(props, `"dynamic_partition.enable" = "false"`)
+		}
+	} else {
+		beforeEnabled := !before.DynamicPartitionDisabled
+		afterEnabled := !after.DynamicPartitionDisabled
+		if beforeEnabled != afterEnabled {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.enable" = "%t"`, afterEnabled))
+		}
+		if beforeUnit != afterUnit {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit))
+		}
+		if before.DynamicPartitionStart != after.DynamicPartitionStart {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
+		}
+		if before.DynamicPartitionEnd != after.DynamicPartitionEnd {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd))
+		}
+		beforePrefix := effectiveDorisDynamicPartitionPrefix(before)
+		afterPrefix := effectiveDorisDynamicPartitionPrefix(after)
+		if beforePrefix != afterPrefix {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.prefix" = %q`, afterPrefix))
+		}
+	}
+	if len(props) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", "))
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered

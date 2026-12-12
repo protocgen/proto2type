@@ -971,6 +971,10 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
 	}
+	// 3. Dynamic-partition property updates (SET (...)).
+	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
 }
 
@@ -1037,7 +1041,71 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
 	}
+	if dynStmt := buildDorisDynamicPartitionAlterSQL(before, after, fullTableName); dynStmt != "" {
+		stmts = append(stmts, dynStmt)
+	}
 	return stmts, nil
+}
+
+func effectiveDorisDynamicPartitionPrefix(t DorisTableDescriptor) string {
+	if strings.TrimSpace(t.DynamicPartitionTimeUnit) == "" {
+		return ""
+	}
+	p := strings.TrimSpace(t.DynamicPartitionPrefix)
+	if p == "" {
+		return "p"
+	}
+	return p
+}
+
+func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, fullTableName string) string {
+	beforeUnit := strings.ToUpper(strings.TrimSpace(before.DynamicPartitionTimeUnit))
+	afterUnit := strings.ToUpper(strings.TrimSpace(after.DynamicPartitionTimeUnit))
+	if beforeUnit == "" && afterUnit == "" {
+		return ""
+	}
+	var props []string
+	if beforeUnit == "" && afterUnit != "" {
+		enableVal := "true"
+		if after.DynamicPartitionDisabled {
+			enableVal = "false"
+		}
+		props = append(props,
+			fmt.Sprintf(`"dynamic_partition.enable" = %q`, enableVal),
+			fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit),
+			fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart),
+			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
+			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
+		)
+	} else if beforeUnit != "" && afterUnit == "" {
+		if !before.DynamicPartitionDisabled {
+			props = append(props, `"dynamic_partition.enable" = "false"`)
+		}
+	} else {
+		beforeEnabled := !before.DynamicPartitionDisabled
+		afterEnabled := !after.DynamicPartitionDisabled
+		if beforeEnabled != afterEnabled {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.enable" = "%t"`, afterEnabled))
+		}
+		if beforeUnit != afterUnit {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.time_unit" = %q`, afterUnit))
+		}
+		if before.DynamicPartitionStart != after.DynamicPartitionStart {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.start" = "%d"`, after.DynamicPartitionStart))
+		}
+		if before.DynamicPartitionEnd != after.DynamicPartitionEnd {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd))
+		}
+		beforePrefix := effectiveDorisDynamicPartitionPrefix(before)
+		afterPrefix := effectiveDorisDynamicPartitionPrefix(after)
+		if beforePrefix != afterPrefix {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.prefix" = %q`, afterPrefix))
+		}
+	}
+	if len(props) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", "))
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered

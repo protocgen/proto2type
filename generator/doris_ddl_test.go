@@ -865,6 +865,13 @@ func TestGlobalPlatformDorisDDL_ValidationAndEdgeCases(t *testing.T) {
 		mod  func(*DorisTableDescriptor)
 	}{
 		{"empty_database_name_on_global_platform", func(d *DorisTableDescriptor) { d.DatabaseName = "" }},
+		{"reserved_telemetry_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "telemetry" }},
+		{"reserved_telemetry_upper_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "TELEMETRY" }},
+		{"reserved_audit_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "audit" }},
+		{"reserved_terminology_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "terminology" }},
+		{"reserved_terminology_rag_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "terminology_rag" }},
+		{"reserved_tenant_prefix_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "tenant_metrics" }},
+		{"reserved_tenant_prefix_mixed_case_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "Tenant_Metrics" }},
 		{"sql_injection_database_name", func(d *DorisTableDescriptor) { d.DatabaseName = "candela; DROP TABLE x" }},
 		{"negative_buckets", func(d *DorisTableDescriptor) { d.Buckets = -1 }},
 		{"invalid_dynamic_partition_time_unit", func(d *DorisTableDescriptor) { d.DynamicPartitionTimeUnit = "SECOND" }},
@@ -886,10 +893,25 @@ func TestGlobalPlatformDorisDDL_ValidationAndEdgeCases(t *testing.T) {
 			if got := d.BuildDorisCreateTableSQL("", 0); got != "" {
 				t.Errorf("expected empty DDL for %s, got:\n%s", bc.name, got)
 			}
+			if got := d.BuildDorisAtlasHCL("", 0); got != "" {
+				t.Errorf("expected empty HCL for %s, got:\n%s", bc.name, got)
+			}
 		})
 	}
 
-	// 5. Two GLOBAL_PLATFORM tables sharing table_name in different database_names do not collide.
+	// 4b. ParseDorisAtlasHCL rejects reserved GLOBAL_PLATFORM schema like schema.audit.
+	if _, err := ParseDorisAtlasHCL(`table "llm_spans" {
+  schema = schema.audit
+  column "span_id" {
+    type = varchar(64)
+    null = false
+  }
+}`); err == nil {
+		t.Errorf("expected ParseDorisAtlasHCL to reject schema.audit on GLOBAL_PLATFORM")
+	}
+
+	// 5. Two GLOBAL_PLATFORM tables sharing table_name in different database_names do not collide
+	// and round-trip cleanly through HCL while staying distinct.
 	d1 := autoDesc
 	d1.DatabaseName = "candela"
 	d2 := autoDesc
@@ -899,6 +921,83 @@ func TestGlobalPlatformDorisDDL_ValidationAndEdgeCases(t *testing.T) {
 	}
 	if dorisTableEvolutionIdentity(d1) == dorisTableEvolutionIdentity(d2) {
 		t.Errorf("expected distinct dorisTableEvolutionIdentity across different GLOBAL_PLATFORM database_names")
+	}
+	hcl1 := d1.BuildDorisAtlasHCL("", 0)
+	hcl2 := d2.BuildDorisAtlasHCL("", 0)
+	parsed1, err := ParseDorisAtlasHCL(hcl1)
+	if err != nil || len(parsed1) != 1 {
+		t.Fatalf("ParseDorisAtlasHCL(candela) failed: err=%v len=%d", err, len(parsed1))
+	}
+	parsed2, err := ParseDorisAtlasHCL(hcl2)
+	if err != nil || len(parsed2) != 1 {
+		t.Fatalf("ParseDorisAtlasHCL(billing) failed: err=%v len=%d", err, len(parsed2))
+	}
+	if parsed1[0].DatabaseScope != "GLOBAL_PLATFORM" || parsed1[0].DatabaseName != "candela" {
+		t.Errorf("candela HCL round-trip lost scope/db: %+v", parsed1[0])
+	}
+	if parsed2[0].DatabaseScope != "GLOBAL_PLATFORM" || parsed2[0].DatabaseName != "billing" {
+		t.Errorf("billing HCL round-trip lost scope/db: %+v", parsed2[0])
+	}
+	if dorisScopeTableIdentity(parsed1[0]) == dorisScopeTableIdentity(parsed2[0]) {
+		t.Errorf("expected distinct dorisScopeTableIdentity after HCL round-trip")
+	}
+	if dorisTableEvolutionIdentity(parsed1[0]) == dorisTableEvolutionIdentity(parsed2[0]) {
+		t.Errorf("expected distinct dorisTableEvolutionIdentity after HCL round-trip")
+	}
+
+	// 6. Explicit dynamic_partition.enable = "false" is preserved across HCL parse -> render and DDL.
+	disabledHCL := `table "llm_spans" {
+  schema = schema.candela
+  column "span_date" {
+    type = datev2
+    null = false
+  }
+  column "span_id" {
+    type = varchar(64)
+    null = false
+  }
+  unique_key {
+    columns = [column.span_date, column.span_id]
+  }
+  distributed_by_hash {
+    columns = [column.span_id]
+    buckets = "auto"
+  }
+  partition_by_range {
+    columns = [column.span_date]
+  }
+  properties {
+    compression = "zstd"
+    enable_unique_key_merge_on_write = "true"
+    "dynamic_partition.enable" = "false"
+    "dynamic_partition.time_unit" = "DAY"
+    "dynamic_partition.start" = "-30"
+    "dynamic_partition.end" = "3"
+    "dynamic_partition.prefix" = "p"
+    sync_tier = "INTERNAL_ONLY"
+  }
+}`
+	parsedDisabled, err := ParseDorisAtlasHCL(disabledHCL)
+	if err != nil || len(parsedDisabled) != 1 {
+		t.Fatalf("ParseDorisAtlasHCL(disabled) failed: err=%v len=%d", err, len(parsedDisabled))
+	}
+	if !parsedDisabled[0].DynamicPartitionDisabled {
+		t.Fatalf("expected DynamicPartitionDisabled=true when dynamic_partition.enable=\"false\" with non-empty time_unit")
+	}
+	reRenderedHCL := parsedDisabled[0].BuildDorisAtlasHCL("", 0)
+	if !strings.Contains(reRenderedHCL, `"dynamic_partition.enable" = "false"`) {
+		t.Errorf("expected re-rendered HCL to preserve dynamic_partition.enable = \"false\":\n%s", reRenderedHCL)
+	}
+	if strings.Contains(reRenderedHCL, `"dynamic_partition.enable" = "true"`) {
+		t.Errorf("unexpected dynamic_partition.enable = \"true\" in re-rendered HCL:\n%s", reRenderedHCL)
+	}
+	reRenderedDDL := parsedDisabled[0].BuildDorisCreateTableSQL("", 0)
+	if !strings.Contains(reRenderedDDL, `"dynamic_partition.enable" = "false"`) {
+		t.Errorf("expected re-rendered DDL to preserve dynamic_partition.enable = \"false\":\n%s", reRenderedDDL)
+	}
+	reRenderedSRHCL := parsedDisabled[0].BuildStarRocksAtlasHCL("", 0)
+	if !strings.Contains(reRenderedSRHCL, `"dynamic_partition.enable" = "false"`) {
+		t.Errorf("expected re-rendered StarRocks HCL to preserve dynamic_partition.enable = \"false\":\n%s", reRenderedSRHCL)
 	}
 }
 
@@ -942,6 +1041,7 @@ func TestDorisMap_GeneratedCodeCompilesAndRoundTrips(t *testing.T) {
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"google.golang.org/genproto/googleapis/type/date"
@@ -995,6 +1095,99 @@ func TestDorisMapRoundTrip(t *testing.T) {
 	}
 	if out.OrgSlug != in.OrgSlug || out.TraceId != in.TraceId || out.SpanId != in.SpanId {
 		t.Fatalf("scalar round-trip mismatch: got %+v", out)
+	}
+}
+
+func TestDorisMapScanEdgeCasesAndRuntimeHelpers(t *testing.T) {
+	// 1. Doris server unquoted non-string keys: {1:"a", 2:"b"}
+	var intMap DorisMap[int32, string]
+	if err := intMap.Scan([]byte(` + "`" + `{1:"a", 2:"b"}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[int32, string].Scan unquoted keys failed: %v", err)
+	}
+	wantInt := DorisMap[int32, string]{1: "a", 2: "b"}
+	if !reflect.DeepEqual(intMap, wantInt) {
+		t.Fatalf("DorisMap[int32, string] mismatch: got %v, want %v", intMap, wantInt)
+	}
+
+	// 2. Unquoted bool keys & negative int64 keys & colons/commas/escaped quotes in values
+	var boolMap DorisMap[bool, string]
+	if err := boolMap.Scan([]byte(` + "`" + `{true:"x:1", false:"y,2"}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[bool, string].Scan failed: %v", err)
+	}
+	if !reflect.DeepEqual(boolMap, DorisMap[bool, string]{true: "x:1", false: "y,2"}) {
+		t.Fatalf("DorisMap[bool, string] mismatch: got %v", boolMap)
+	}
+
+	var i64KeyMap DorisMap[int64, int64]
+	if err := i64KeyMap.Scan([]byte(` + "`" + `{-5:100, 10:20}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[int64, int64].Scan failed: %v", err)
+	}
+	if !reflect.DeepEqual(i64KeyMap, DorisMap[int64, int64]{-5: 100, 10: 20}) {
+		t.Fatalf("DorisMap[int64, int64] mismatch: got %v", i64KeyMap)
+	}
+
+	// 3. Reject JSON null values instead of coercing to zero values
+	var strMap DorisMap[string, string]
+	if err := strMap.Scan([]byte(` + "`" + `{"k":null}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[string, string].Scan({\"k\":null}) to return error")
+	}
+	var int64ValMap DorisMap[string, int64]
+	if err := int64ValMap.Scan([]byte(` + "`" + `{"k":null}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[string, int64].Scan({\"k\":null}) to return error")
+	}
+	if err := intMap.Scan([]byte(` + "`" + `{1:null}` + "`" + `)); err == nil {
+		t.Fatal("expected DorisMap[int32, string].Scan({1:null}) to return error")
+	}
+
+	// 4. Preserve explicit empty string and explicit zero values
+	if err := strMap.Scan([]byte(` + "`" + `{"k":""}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[string, string].Scan({\"k\":\"\"}) failed: %v", err)
+	}
+	if !reflect.DeepEqual(strMap, DorisMap[string, string]{"k": ""}) {
+		t.Fatalf("DorisMap[string, string] empty value mismatch: got %v", strMap)
+	}
+	if err := int64ValMap.Scan([]byte(` + "`" + `{"k":0}` + "`" + `)); err != nil {
+		t.Fatalf("DorisMap[string, int64].Scan({\"k\":0}) failed: %v", err)
+	}
+	if !reflect.DeepEqual(int64ValMap, DorisMap[string, int64]{"k": 0}) {
+		t.Fatalf("DorisMap[string, int64] zero value mismatch: got %v", int64ValMap)
+	}
+
+	// 5. Generated runtime checks: reserved GLOBAL_PLATFORM name rejection, HCL dynamic_partition.enable=false,
+	//    and dynamic_partition ALTER TABLE SET (...).
+	badDesc := LlmSpanRecordDorisTable()
+	badDesc.DatabaseName = "telemetry"
+	if badDesc.BuildDorisCreateTableSQL("", 0) != "" {
+		t.Fatal("expected generated runtime to reject GLOBAL_PLATFORM database_name=telemetry")
+	}
+	badDesc.DatabaseName = "tenant_metrics"
+	if badDesc.BuildDorisCreateTableSQL("", 0) != "" {
+		t.Fatal("expected generated runtime to reject GLOBAL_PLATFORM database_name=tenant_metrics")
+	}
+
+	before := LlmSpanRecordDorisTable()
+	before.DynamicPartitionEnd = 3
+	after := LlmSpanRecordDorisTable()
+	after.DynamicPartitionEnd = 7
+	stmts, err := before.BuildDorisAlterTableSQL(after, "")
+	if err != nil {
+		t.Fatalf("runtime BuildDorisAlterTableSQL failed: %v", err)
+	}
+	wantAlter := ` + "`" + `ALTER TABLE internal.candela.llm_spans SET ("dynamic_partition.end" = "7");` + "`" + `
+	if len(stmts) != 1 || stmts[0] != wantAlter {
+		t.Fatalf("runtime dynamic_partition alter mismatch: got %v, want [%s]", stmts, wantAlter)
+	}
+
+	hclDisabled := strings.ReplaceAll(before.BuildDorisAtlasHCL("", 0), ` + "`" + `"dynamic_partition.enable" = "true"` + "`" + `, ` + "`" + `"dynamic_partition.enable" = "false"` + "`" + `)
+	parsedDisabled, err := ParseDorisAtlasHCL(hclDisabled)
+	if err != nil || len(parsedDisabled) != 1 {
+		t.Fatalf("runtime ParseDorisAtlasHCL(disabled) failed: err=%v len=%d", err, len(parsedDisabled))
+	}
+	if !parsedDisabled[0].DynamicPartitionDisabled {
+		t.Fatal("expected runtime ParseDorisAtlasHCL to set DynamicPartitionDisabled=true")
+	}
+	if !strings.Contains(parsedDisabled[0].BuildDorisAtlasHCL("", 0), ` + "`" + `"dynamic_partition.enable" = "false"` + "`" + `) {
+		t.Fatal("expected runtime BuildDorisAtlasHCL to preserve dynamic_partition.enable=false")
 	}
 }
 `
