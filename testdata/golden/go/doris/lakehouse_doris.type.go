@@ -4304,7 +4304,11 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		if beforeSR == "" || afterSR == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeSR != afterSR || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+		if beforeSR == afterSR && bc.Nullable == ac.Nullable {
+			if bc.Comment != ac.Comment {
+				stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s COMMENT %s;", fullTableName, formatDorisDDLColumnIdent(ac.ColumnName), quoteDorisSQLComment(ac.Comment)))
+			}
+		} else {
 			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterSR, true, bc.Comment != "" && ac.Comment == "")))
 		}
 	}

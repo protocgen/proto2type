@@ -1387,9 +1387,14 @@ func parseCheckDefBytes(b []byte) CheckDefIR {
 	return chk
 }
 
-// parseSemanticRefBytes decodes a serialized SemanticRef message into *DorisSemanticRef.
-func parseSemanticRefBytes(b []byte) *DorisSemanticRef {
-	sr := &DorisSemanticRef{}
+// parseSemanticRefBytesInto merges a serialized SemanticRef message into dst, preserving
+// protobuf last-value-wins scalar semantics across repeated wire occurrences of a singular
+// message field.
+func parseSemanticRefBytesInto(dst *DorisSemanticRef, b []byte) *DorisSemanticRef {
+	var sr DorisSemanticRef
+	if dst != nil {
+		sr = *dst
+	}
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1439,7 +1444,7 @@ func parseSemanticRefBytes(b []byte) *DorisSemanticRef {
 	if sr.TargetTable == "" && sr.TargetColumn == "" && sr.Cardinality == "" && sr.Entity == "" {
 		return nil
 	}
-	return sr
+	return &sr
 }
 
 // semanticRefFromProto converts a protobuf SemanticRef option message into a DorisSemanticRef,
@@ -2538,9 +2543,7 @@ func parseColumnMetaBytesWithKind(b []byte, dst *DorisColumnMetaIR, isLegacy boo
 		case 33: // SemanticRef semantic_ref = 33 (ext 1307 and legacy ext 50200)
 			if typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
-					if sr := parseSemanticRefBytes(v); sr != nil {
-						dst.SemanticRef = sr
-					}
+					dst.SemanticRef = parseSemanticRefBytesInto(dst.SemanticRef, v)
 					b = b[m:]
 					continue
 				}

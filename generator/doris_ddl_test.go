@@ -509,6 +509,7 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 			{ColumnName: "note_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true, Comment: "Old note"},
 			{ColumnName: "author", DorisType: "VARCHAR(64)", Nullable: true, Comment: "Remove me"},
 			{ColumnName: "body", DorisType: "VARCHAR(256)", Nullable: true},
+			{ColumnName: "category", DorisType: "VARCHAR(32)", Nullable: true, Comment: "Old cat"},
 		},
 	}
 	nextAlter := genpkg.DorisTableDescriptor{
@@ -521,6 +522,7 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 			{ColumnName: "note_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true, Comment: "Updated \"doc\" — v2"},
 			{ColumnName: "author", DorisType: "VARCHAR(64)", Nullable: true},
 			{ColumnName: "body", DorisType: "VARCHAR(256)", Nullable: true, Comment: "Added doc"},
+			{ColumnName: "category", DorisType: "VARCHAR(64)", Nullable: true, Comment: "Widened cat"},
 			{ColumnName: "summary", DorisType: "VARCHAR(128)", Nullable: true, Comment: "Short summary"},
 		},
 	}
@@ -544,12 +546,25 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 			t.Errorf("%s AlterTableSQL mismatch:\nplugin=%v\nruntime=%v", eng.name, pStmts, rStmts)
 		}
 		joined := strings.Join(pStmts, "\n")
-		for _, want := range []string{
-			"MODIFY COLUMN note_id VARCHAR(64) NOT NULL COMMENT \"Updated \\\"doc\\\" — v2\";",
-			"MODIFY COLUMN author VARCHAR(64) COMMENT \"\";",
-			"MODIFY COLUMN body VARCHAR(256) COMMENT \"Added doc\";",
-			"ADD COLUMN summary VARCHAR(128) COMMENT \"Short summary\";",
-		} {
+		var wants []string
+		if eng.name == "starrocks" {
+			wants = []string{
+				"MODIFY COLUMN note_id COMMENT \"Updated \\\"doc\\\" — v2\";",
+				"MODIFY COLUMN author COMMENT \"\";",
+				"MODIFY COLUMN body COMMENT \"Added doc\";",
+				"MODIFY COLUMN category VARCHAR(64) COMMENT \"Widened cat\";",
+				"ADD COLUMN summary VARCHAR(128) COMMENT \"Short summary\";",
+			}
+		} else {
+			wants = []string{
+				"MODIFY COLUMN note_id VARCHAR(64) NOT NULL COMMENT \"Updated \\\"doc\\\" — v2\";",
+				"MODIFY COLUMN author VARCHAR(64) COMMENT \"\";",
+				"MODIFY COLUMN body VARCHAR(256) COMMENT \"Added doc\";",
+				"MODIFY COLUMN category VARCHAR(64) COMMENT \"Widened cat\";",
+				"ADD COLUMN summary VARCHAR(128) COMMENT \"Short summary\";",
+			}
+		}
+		for _, want := range wants {
 			if !strings.Contains(joined, want) {
 				t.Errorf("%s AlterTableSQL missing %q in:\n%s", eng.name, want, joined)
 			}
@@ -2071,5 +2086,66 @@ func TestGeneratedCatalogDescriptor(t *testing.T) {
 				t.Errorf("%s: expected empty Doris HCL, got %q", tc.name, got)
 			}
 		})
+	}
+
+	// Regression: repeated wire tag-33 (semantic_ref) occurrences must merge with last-value-wins scalar semantics.
+	var sr1, sr2, colBuf []byte
+	sr1 = protowire.AppendTag(sr1, 1, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "patients")
+	sr1 = protowire.AppendTag(sr1, 3, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "1:1")
+	sr1 = protowire.AppendTag(sr1, 4, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "patient")
+
+	sr2 = protowire.AppendTag(sr2, 2, protowire.BytesType)
+	sr2 = protowire.AppendString(sr2, "patient_id")
+	sr2 = protowire.AppendTag(sr2, 3, protowire.BytesType)
+	sr2 = protowire.AppendString(sr2, "N:1")
+
+	colBuf = protowire.AppendTag(colBuf, 1, protowire.BytesType)
+	colBuf = protowire.AppendString(colBuf, "VARCHAR(64)")
+	colBuf = protowire.AppendTag(colBuf, 33, protowire.BytesType)
+	colBuf = protowire.AppendBytes(colBuf, sr1)
+	colBuf = protowire.AppendTag(colBuf, 33, protowire.BytesType)
+	colBuf = protowire.AppendBytes(colBuf, sr2)
+
+	mergedFO := &descriptorpb.FieldOptions{}
+	mergedFO.ProtoReflect().SetUnknown(buildWireExtension(legacyColumnMetaExtensionNumber, colBuf))
+	mergedFDP := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("merged_semantic_ref.proto"),
+		Package: proto.String("test.catalog.v1"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("example.com/catalog/v1;catalogv1"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("MergedRefMsg"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("patient_id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("patientId"),
+						Options:  mergedFO,
+					},
+				},
+			},
+		},
+	}
+	mergedGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{mergedFDP}}, []string{"merged_semantic_ref.proto"})
+	meta := extractDorisColumnMeta(mergedGen.Files[0].Messages[0].Fields[0])
+	if meta == nil || meta.SemanticRef == nil {
+		t.Fatalf("expected non-nil merged SemanticRef, got %+v", meta)
+	}
+	wantSR := DorisSemanticRef{
+		TargetTable:  "patients",
+		TargetColumn: "patient_id",
+		Cardinality:  "N:1",
+		Entity:       "patient",
+	}
+	if *meta.SemanticRef != wantSR {
+		t.Errorf("merged SemanticRef = %+v, want %+v", *meta.SemanticRef, wantSR)
 	}
 }
