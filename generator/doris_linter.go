@@ -956,8 +956,8 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		if beforeType == "" || afterType == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeType != afterType || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
+		if beforeType != afterType || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterType, true, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	// 2. Newly added columns (ADD COLUMN).
@@ -1031,8 +1031,8 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		if beforeSR == "" || afterSR == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeSR != afterSR || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
+		if beforeSR != afterSR || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterSR, true, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	for _, ac := range after.Columns {
@@ -1211,8 +1211,8 @@ func BuildIcebergAlterTableSQL(before, after DorisTableDescriptor, tenantSlug st
 				Message:    fmt.Sprintf("unsafe Iceberg type evolution on column %q from %q to %q", ac.ColumnName, beforeIce, afterIce),
 			}
 		}
-		if beforeIce != afterIce || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterIce, false)))
+		if beforeIce != afterIce || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterIce, false, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	for _, ac := range after.Columns {
@@ -1527,6 +1527,10 @@ func icebergQualifiedTableName(t DorisTableDescriptor, slug string) string {
 }
 
 func formatDorisAlterColumnClause(c DorisColumnDescriptor, colType string, includeDefaults bool) string {
+	return formatDorisAlterColumnClauseWithComment(c, colType, includeDefaults, false)
+}
+
+func formatDorisAlterColumnClauseWithComment(c DorisColumnDescriptor, colType string, includeDefaults, clearComment bool) string {
 	colIdent := formatDorisDDLColumnIdent(c.ColumnName)
 	clause := fmt.Sprintf("%s %s", colIdent, colType)
 	if !c.Nullable {
@@ -1540,6 +1544,11 @@ func formatDorisAlterColumnClause(c DorisColumnDescriptor, colType string, inclu
 		}
 	} else if includeDefaults && c.DefaultValue != "" {
 		clause += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
+	}
+	if c.Comment != "" {
+		clause += " COMMENT " + quoteDorisSQLComment(c.Comment)
+	} else if clearComment {
+		clause += ` COMMENT ""`
 	}
 	return clause
 }

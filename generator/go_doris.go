@@ -300,6 +300,7 @@ func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) m
 		"DorisBoolArray",
 		"DorisColumnDescriptor",
 		"DorisIndexDescriptor",
+		"DorisSemanticRef",
 		"DorisTableDescriptor",
 		"DorisLintRule",
 		"DORIS001_IMMUTABLE_KEY",
@@ -352,6 +353,11 @@ func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) m
 		"appendDorisDynamicPartitionProperties",
 		"appendDorisHCLDynamicPartitionProperties",
 		"isValidDorisDynamicPartitionTimeUnit",
+		"isValidDorisComment",
+		"quoteDorisSQLComment",
+		"isValidDorisDataClassification",
+		"isValidDorisRlsDimension",
+		"formatDorisAlterColumnClauseWithComment",
 	}
 	if hasMapColumns {
 		syms = append(syms, "DorisMap", "dorisNullableMapValue", "normalizeDorisMapJSON", "parseDorisMapKey")
@@ -452,6 +458,12 @@ func buildDorisTablesForFile(file *protogen.File, opts *Options) ([]*dorisTableI
 }
 
 // validateDorisTableMeta validates all SQL identifiers, database scopes, and sync tiers
+// cleanDorisProtoComment strips leading proto comment markers and collapses
+// whitespace into a single line suitable for SQL COMMENT literals.
+func cleanDorisProtoComment(raw string) string {
+	return strings.Join(strings.Fields(cleanComment(raw)), " ")
+}
+
 // on a message's DorisTableMetaIR before code generation.
 func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error {
 	fullName := msg.Desc.FullName()
@@ -511,6 +523,19 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	}
 	if err := validateTableServiceMeta(string(fullName), meta); err != nil {
 		return err
+	}
+	if !isValidDorisComment(meta.Domain) {
+		return fmt.Errorf("message %s: invalid characters in domain %q", fullName, meta.Domain)
+	}
+	for _, tag := range meta.Tags {
+		if !isValidDorisComment(tag) {
+			return fmt.Errorf("message %s: invalid characters in tags entry %q", fullName, tag)
+		}
+	}
+	for _, rel := range meta.SemanticRelations {
+		if !isValidDorisComment(rel) {
+			return fmt.Errorf("message %s: invalid characters in semantic_relations entry %q", fullName, rel)
+		}
 	}
 	checkList := func(label string, items []string) error {
 		for _, item := range items {
@@ -958,6 +983,11 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		colDescs[i] = c.ColDesc
 	}
 
+	tableComment := cleanDorisProtoComment(string(msg.Comments.Leading))
+	if !isValidDorisComment(tableComment) {
+		return nil, fmt.Errorf("message %s: invalid characters in leading comment %q", msg.Desc.FullName(), tableComment)
+	}
+
 	desc := DorisTableDescriptor{
 		TableName:                meta.TableName,
 		MessageName:              msg.GoIdent.GoName,
@@ -984,6 +1014,10 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		DynamicPartitionStart:    meta.DynamicPartitionStart,
 		DynamicPartitionEnd:      meta.DynamicPartitionEnd,
 		DynamicPartitionPrefix:   strings.TrimSpace(meta.DynamicPartitionPrefix),
+		Comment:                  tableComment,
+		Domain:                   meta.Domain,
+		Tags:                     append([]string(nil), meta.Tags...),
+		SemanticRelations:        append([]string(nil), meta.SemanticRelations...),
 		Columns:                  colDescs,
 	}
 
@@ -1047,6 +1081,35 @@ func buildDorisColumnIR(
 	}
 	if (colMeta.DefaultValue != "" || colMeta.HasDefaultValue) && isDorisArrayStructMeta(colMeta) {
 		return nil, fmt.Errorf("field %s: default_value is forbidden on ARRAY<STRUCT<...>> column %q", field.Desc.FullName(), colName)
+	}
+	if !isValidDataClassification(colMeta.Classification) {
+		return nil, fmt.Errorf("field %s: invalid classification %q", field.Desc.FullName(), colMeta.Classification)
+	}
+	if !isValidRlsDimension(colMeta.RlsDimension) {
+		return nil, fmt.Errorf("field %s: invalid rls_dimension %q", field.Desc.FullName(), colMeta.RlsDimension)
+	}
+	for _, tag := range colMeta.Tags {
+		if !isValidDorisComment(tag) {
+			return nil, fmt.Errorf("field %s: invalid characters in tags entry %q", field.Desc.FullName(), tag)
+		}
+	}
+	if colMeta.SemanticRef != nil {
+		if colMeta.SemanticRef.TargetTable != "" && !isValidSQLIdentifier(colMeta.SemanticRef.TargetTable) {
+			return nil, fmt.Errorf("field %s: invalid SQL identifier for semantic_ref.target_table %q", field.Desc.FullName(), colMeta.SemanticRef.TargetTable)
+		}
+		if colMeta.SemanticRef.TargetColumn != "" && !isValidSQLIdentifier(colMeta.SemanticRef.TargetColumn) {
+			return nil, fmt.Errorf("field %s: invalid SQL identifier for semantic_ref.target_column %q", field.Desc.FullName(), colMeta.SemanticRef.TargetColumn)
+		}
+		if !isValidDorisComment(colMeta.SemanticRef.Cardinality) {
+			return nil, fmt.Errorf("field %s: invalid characters in semantic_ref.cardinality %q", field.Desc.FullName(), colMeta.SemanticRef.Cardinality)
+		}
+		if !isValidDorisComment(colMeta.SemanticRef.Entity) {
+			return nil, fmt.Errorf("field %s: invalid characters in semantic_ref.entity %q", field.Desc.FullName(), colMeta.SemanticRef.Entity)
+		}
+	}
+	colComment := cleanDorisProtoComment(string(field.Comments.Leading))
+	if !isValidDorisComment(colComment) {
+		return nil, fmt.Errorf("field %s: invalid characters in leading comment %q", field.Desc.FullName(), colComment)
 	}
 
 	isConflict := func(name string) bool {
@@ -1230,6 +1293,11 @@ func buildDorisColumnIR(
 		}
 	}
 
+	var semRefCopy *DorisSemanticRef
+	if colMeta.SemanticRef != nil {
+		cp := *colMeta.SemanticRef
+		semRefCopy = &cp
+	}
 	colDesc := DorisColumnDescriptor{
 		ColumnName:      colName,
 		ProtoFieldName:  protoFieldName,
@@ -1242,6 +1310,11 @@ func buildDorisColumnIR(
 		IsPartitionKey:  isPK,
 		StripEnumPrefix: stripPrefix,
 		DefaultValue:    colMeta.DefaultValue,
+		Comment:         colComment,
+		Classification:  colMeta.Classification,
+		RlsDimension:    colMeta.RlsDimension,
+		Tags:            append([]string(nil), colMeta.Tags...),
+		SemanticRef:     semRefCopy,
 	}
 
 	col := &dorisColumnIR{
@@ -1579,6 +1652,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	stringsTrimPrefix := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimPrefix"})
 	stringsTrimSuffix := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimSuffix"})
 	stringsTrimSpace := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "strings", GoName: "TrimSpace"})
+	utf8ValidString := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "unicode/utf8", GoName: "ValidString"})
 	timeTime := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "time", GoName: "Time"})
 	timeDate := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "time", GoName: "Date"})
 	timeMonth := g.QualifiedGoIdent(protogen.GoIdent{GoImportPath: "time", GoName: "Month"})
@@ -2159,6 +2233,15 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 
+	g.P("// DorisSemanticRef describes a semantic foreign-key relationship from a column")
+	g.P("// to another table/column in the lakehouse catalog.")
+	g.P("type DorisSemanticRef struct {")
+	g.P("\tTargetTable  string")
+	g.P("\tTargetColumn string")
+	g.P("\tCardinality  string")
+	g.P("\tEntity       string")
+	g.P("}")
+	g.P()
 	g.P("// DorisColumnDescriptor describes a single physical column in an Apache Doris")
 	g.P("// and Apache Iceberg lakehouse table.")
 	g.P("type DorisColumnDescriptor struct {")
@@ -2174,6 +2257,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tStripEnumPrefix bool")
 	g.P("\tDefaultValue    string")
 	g.P("\tComment         string")
+	g.P("\tClassification  string")
+	g.P("\tRlsDimension    string")
+	g.P("\tTags            []string")
+	g.P("\tSemanticRef     *DorisSemanticRef")
 	g.P("}")
 	g.P()
 
@@ -2277,6 +2364,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tDynamicPartitionEnd      int32")
 	g.P("\tDynamicPartitionPrefix   string")
 	g.P("\tEnableMoW                bool")
+	g.P("\tComment                  string")
+	g.P("\tDomain                   string")
+	g.P("\tTags                     []string")
+	g.P("\tSemanticRelations        []string")
 	g.P("\tIndexes                  []DorisIndexDescriptor")
 	g.P("\tColumns                  []DorisColumnDescriptor")
 	g.P("}")
@@ -2568,9 +2659,77 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 
+	g.P("func isValidDorisComment(s string) bool {")
+	g.P("\tif !", utf8ValidString, "(s) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tfor i := 0; i < len(s); i++ {")
+	g.P("\t\tb := s[i]")
+	g.P("\t\tif (b < 0x20 && b != '\\t' && b != '\\n' && b != '\\r') || b == 0x7f {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn true")
+	g.P("}")
+	g.P()
+	g.P("func quoteDorisSQLComment(s string) string {")
+	g.P("\tvar b ", stringsBuilder)
+	g.P("\tb.Grow(len(s) + 2)")
+	g.P("\tb.WriteByte('\"')")
+	g.P("\tfor i := 0; i < len(s); i++ {")
+	g.P("\t\tswitch s[i] {")
+	g.P("\t\tcase '\\\\':")
+	g.P("\t\t\tb.WriteString(`\\\\`)")
+	g.P("\t\tcase '\"':")
+	g.P("\t\t\tb.WriteString(`\\\"`)")
+	g.P("\t\tcase '\\n':")
+	g.P("\t\t\tb.WriteString(`\\n`)")
+	g.P("\t\tcase '\\r':")
+	g.P("\t\t\tb.WriteString(`\\r`)")
+	g.P("\t\tcase '\\t':")
+	g.P("\t\t\tb.WriteString(`\\t`)")
+	g.P("\t\tdefault:")
+	g.P("\t\t\tb.WriteByte(s[i])")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tb.WriteByte('\"')")
+	g.P("\treturn b.String()")
+	g.P("}")
+	g.P()
+	g.P("func isValidDorisDataClassification(s string) bool {")
+	g.P("\tswitch s {")
+	g.P("\tcase \"\", \"PUBLIC\", \"INTERNAL\", \"CONFIDENTIAL\", \"PII\", \"PHI\", \"PART2_PROTECTED\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+	g.P("func isValidDorisRlsDimension(s string) bool {")
+	g.P("\tswitch s {")
+	g.P("\tcase \"\", \"TENANT_ID\", \"SERVICING_FACILITY\", \"NAVIGATED_FACILITY\", \"PROGRAM_KEY\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
 	g.P("func validateDorisDescriptor(t DorisTableDescriptor) bool {")
 	g.P("\tif !isValidDorisSQLIdentifier(t.TableName) || !isValidDorisDatabaseScope(t.DatabaseScope) || !isValidDorisSyncTier(t.SyncTier) {")
 	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif !isValidDorisComment(t.Comment) || !isValidDorisComment(t.Domain) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tfor _, tag := range t.Tags {")
+	g.P("\t\tif !isValidDorisComment(tag) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tfor _, rel := range t.SemanticRelations {")
+	g.P("\t\tif !isValidDorisComment(rel) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tdbName := ", stringsTrimSpace, "(t.DatabaseName)")
 	g.P("\tif t.DatabaseScope == \"GLOBAL_PLATFORM\" && (dbName == \"\" || isReservedDorisGlobalPlatformDatabaseName(dbName)) {")
@@ -2624,6 +2783,28 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tif c.DefaultValue != \"\" && (!isValidDorisDefaultValue(c.DefaultValue) || isDorisArrayStructType(c.DorisType)) {")
 	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tif !isValidDorisComment(c.Comment) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tif !isValidDorisDataClassification(c.Classification) || !isValidDorisRlsDimension(c.RlsDimension) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tfor _, tag := range c.Tags {")
+	g.P("\t\t\tif !isValidDorisComment(tag) {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\tif c.SemanticRef != nil {")
+	g.P("\t\t\tif c.SemanticRef.TargetTable != \"\" && !isValidDorisSQLIdentifier(c.SemanticRef.TargetTable) {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif c.SemanticRef.TargetColumn != \"\" && !isValidDorisSQLIdentifier(c.SemanticRef.TargetColumn) {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif !isValidDorisComment(c.SemanticRef.Cardinality) || !isValidDorisComment(c.SemanticRef.Entity) {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\tcolSet[c.ColumnName] = true")
 	g.P("\t}")
@@ -3179,6 +3360,9 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t} else if c.DefaultValue != \"\" {")
 	g.P("\t\t\tline += ", fmtSprintf, "(\" DEFAULT %q\", c.DefaultValue)")
 	g.P("\t\t}")
+	g.P("\t\tif c.Comment != \"\" {")
+	g.P("\t\t\tline += \" COMMENT \" + quoteDorisSQLComment(c.Comment)")
+	g.P("\t\t}")
 	g.P("\t\tbodyLines = append(bodyLines, line)")
 	g.P("\t}")
 	g.P("\tseenInv := make(map[string]bool)")
@@ -3254,6 +3438,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif distCol == \"\" {")
 	g.P("\t\t\tdistCol = orderedCols[0].ColumnName")
 	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(\"COMMENT \")")
+	g.P("\t\tb.WriteString(quoteDorisSQLComment(t.Comment))")
+	g.P("\t\tb.WriteString(\"\\n\")")
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tpartKind := \"LIST\"")
@@ -3466,6 +3655,9 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t} else if c.DefaultValue != \"\" {")
 	g.P("\t\t\tline += ", fmtSprintf, "(\" DEFAULT %q\", c.DefaultValue)")
 	g.P("\t\t}")
+	g.P("\t\tif c.Comment != \"\" {")
+	g.P("\t\t\tline += \" COMMENT \" + quoteDorisSQLComment(c.Comment)")
+	g.P("\t\t}")
 	g.P("\t\tbodyLines = append(bodyLines, line)")
 	g.P("\t}")
 	g.P("\tseenInv := make(map[string]bool)")
@@ -3550,6 +3742,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif distCol == \"\" {")
 	g.P("\t\t\tdistCol = orderedCols[0].ColumnName")
 	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(\"COMMENT \")")
+	g.P("\t\tb.WriteString(quoteDorisSQLComment(t.Comment))")
+	g.P("\t\tb.WriteString(\"\\n\")")
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tpartKind := \"LIST\"")
@@ -3670,6 +3867,9 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif !c.Nullable {")
 	g.P("\t\t\tline += \" NOT NULL\"")
 	g.P("\t\t}")
+	g.P("\t\tif c.Comment != \"\" {")
+	g.P("\t\t\tline += \" COMMENT \" + quoteDorisSQLComment(c.Comment)")
+	g.P("\t\t}")
 	g.P("\t\tbodyLines = append(bodyLines, line)")
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPartitionCols(t)")
@@ -3679,6 +3879,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tb.WriteString(\" (\\n\")")
 	g.P("\tb.WriteString(", stringsJoin, "(bodyLines, \",\\n\"))")
 	g.P("\tb.WriteString(\"\\n)\\n\")")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(\"COMMENT \")")
+	g.P("\t\tb.WriteString(quoteDorisSQLComment(t.Comment))")
+	g.P("\t\tb.WriteString(\"\\n\")")
+	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tb.WriteString(\"PARTITION BY LIST (\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(partCols))")
@@ -4133,8 +4338,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif beforeType == \"\" || afterType == \"\" {")
 	g.P("\t\t\treturn nil, ", fmtErrorf, "(\"column %q in table %q has empty DorisType and IcebergType\", ac.ColumnName, after.TableName)")
 	g.P("\t\t}")
-	g.P("\t\tif beforeType != afterType || bc.Nullable != ac.Nullable {")
-	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))")
+	g.P("\t\tif beforeType != afterType || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {")
+	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterType, true, bc.Comment != \"\" && ac.Comment == \"\")))")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tfor _, ac := range after.Columns {")
@@ -4204,8 +4409,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif beforeSR == \"\" || afterSR == \"\" {")
 	g.P("\t\t\treturn nil, ", fmtErrorf, "(\"column %q in table %q has empty DorisType and IcebergType\", ac.ColumnName, after.TableName)")
 	g.P("\t\t}")
-	g.P("\t\tif beforeSR != afterSR || bc.Nullable != ac.Nullable {")
-	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))")
+	g.P("\t\tif beforeSR != afterSR || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {")
+	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterSR, true, bc.Comment != \"\" && ac.Comment == \"\")))")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tfor _, ac := range after.Columns {")
@@ -4384,8 +4589,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\tMessage:    ", fmtSprintf, "(\"unsafe Iceberg type evolution on column %q from %q to %q\", ac.ColumnName, beforeIce, afterIce),")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
-	g.P("\t\tif beforeIce != afterIce || bc.Nullable != ac.Nullable {")
-	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClause(ac, afterIce, false)))")
+	g.P("\t\tif beforeIce != afterIce || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {")
+	g.P("\t\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COLUMN %s;\", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterIce, false, bc.Comment != \"\" && ac.Comment == \"\")))")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tfor _, ac := range after.Columns {")
@@ -4812,6 +5017,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("}")
 	g.P()
 	g.P("func formatDorisAlterColumnClause(c DorisColumnDescriptor, colType string, includeDefaults bool) string {")
+	g.P("\treturn formatDorisAlterColumnClauseWithComment(c, colType, includeDefaults, false)")
+	g.P("}")
+	g.P()
+	g.P("func formatDorisAlterColumnClauseWithComment(c DorisColumnDescriptor, colType string, includeDefaults, clearComment bool) string {")
 	g.P("\tcolIdent := formatDorisDDLColumnIdent(c.ColumnName)")
 	g.P("\tclause := ", fmtSprintf, "(\"%s %s\", colIdent, colType)")
 	g.P("\tif !c.Nullable {")
@@ -4825,6 +5034,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t} else if includeDefaults && c.DefaultValue != \"\" {")
 	g.P("\t\tclause += ", fmtSprintf, "(\" DEFAULT %q\", c.DefaultValue)")
+	g.P("\t}")
+	g.P("\tif c.Comment != \"\" {")
+	g.P("\t\tclause += \" COMMENT \" + quoteDorisSQLComment(c.Comment)")
+	g.P("\t} else if clearComment {")
+	g.P("\t\tclause += ` COMMENT \"\"`")
 	g.P("\t}")
 	g.P("\treturn clause")
 	g.P("}")
@@ -6230,6 +6444,18 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 			g.P("\t\tDynamicPartitionPrefix:   ", fmt.Sprintf("%q", d.DynamicPartitionPrefix), ",")
 		}
 	}
+	if d.Comment != "" {
+		g.P("\t\tComment:                  ", fmt.Sprintf("%q", d.Comment), ",")
+	}
+	if d.Domain != "" {
+		g.P("\t\tDomain:                   ", fmt.Sprintf("%q", d.Domain), ",")
+	}
+	if len(d.Tags) > 0 {
+		g.P("\t\tTags:                     ", formatGoStringSliceLiteral(d.Tags), ",")
+	}
+	if len(d.SemanticRelations) > 0 {
+		g.P("\t\tSemanticRelations:        ", formatGoStringSliceLiteral(d.SemanticRelations), ",")
+	}
 	g.P("\t\tColumns: []DorisColumnDescriptor{")
 	for _, c := range d.Columns {
 		g.P("\t\t\t{")
@@ -6244,6 +6470,34 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 		g.P("\t\t\t\tIsPartitionKey:  ", c.IsPartitionKey, ",")
 		g.P("\t\t\t\tStripEnumPrefix: ", c.StripEnumPrefix, ",")
 		g.P("\t\t\t\tDefaultValue:    ", fmt.Sprintf("%q", c.DefaultValue), ",")
+		if c.Comment != "" {
+			g.P("\t\t\t\tComment:         ", fmt.Sprintf("%q", c.Comment), ",")
+		}
+		if c.Classification != "" {
+			g.P("\t\t\t\tClassification:  ", fmt.Sprintf("%q", c.Classification), ",")
+		}
+		if c.RlsDimension != "" {
+			g.P("\t\t\t\tRlsDimension:    ", fmt.Sprintf("%q", c.RlsDimension), ",")
+		}
+		if len(c.Tags) > 0 {
+			g.P("\t\t\t\tTags:            ", formatGoStringSliceLiteral(c.Tags), ",")
+		}
+		if c.SemanticRef != nil {
+			g.P("\t\t\t\tSemanticRef: &DorisSemanticRef{")
+			if c.SemanticRef.TargetTable != "" {
+				g.P("\t\t\t\t\tTargetTable:  ", fmt.Sprintf("%q", c.SemanticRef.TargetTable), ",")
+			}
+			if c.SemanticRef.TargetColumn != "" {
+				g.P("\t\t\t\t\tTargetColumn: ", fmt.Sprintf("%q", c.SemanticRef.TargetColumn), ",")
+			}
+			if c.SemanticRef.Cardinality != "" {
+				g.P("\t\t\t\t\tCardinality:  ", fmt.Sprintf("%q", c.SemanticRef.Cardinality), ",")
+			}
+			if c.SemanticRef.Entity != "" {
+				g.P("\t\t\t\t\tEntity:       ", fmt.Sprintf("%q", c.SemanticRef.Entity), ",")
+			}
+			g.P("\t\t\t\t},")
+		}
 		g.P("\t\t\t},")
 	}
 	g.P("\t\t},")

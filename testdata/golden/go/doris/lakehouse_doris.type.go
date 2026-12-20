@@ -18,6 +18,7 @@ import (
 	strconv "strconv"
 	strings "strings"
 	time "time"
+	utf8 "unicode/utf8"
 )
 
 // DorisScanner is implemented by *sql.Row and *sql.Rows.
@@ -581,6 +582,15 @@ func (a *DorisBoolArray) Scan(src any) error {
 	}
 }
 
+// DorisSemanticRef describes a semantic foreign-key relationship from a column
+// to another table/column in the lakehouse catalog.
+type DorisSemanticRef struct {
+	TargetTable  string
+	TargetColumn string
+	Cardinality  string
+	Entity       string
+}
+
 // DorisColumnDescriptor describes a single physical column in an Apache Doris
 // and Apache Iceberg lakehouse table.
 type DorisColumnDescriptor struct {
@@ -596,6 +606,10 @@ type DorisColumnDescriptor struct {
 	StripEnumPrefix bool
 	DefaultValue    string
 	Comment         string
+	Classification  string
+	RlsDimension    string
+	Tags            []string
+	SemanticRef     *DorisSemanticRef
 }
 
 // DorisIndexDescriptor describes a physical index on an Apache Doris table
@@ -696,6 +710,10 @@ type DorisTableDescriptor struct {
 	DynamicPartitionEnd      int32
 	DynamicPartitionPrefix   string
 	EnableMoW                bool
+	Comment                  string
+	Domain                   string
+	Tags                     []string
+	SemanticRelations        []string
 	Indexes                  []DorisIndexDescriptor
 	Columns                  []DorisColumnDescriptor
 }
@@ -973,9 +991,77 @@ func isReservedDorisGlobalPlatformDatabaseName(dbName string) bool {
 	return strings.HasPrefix(lower, "tenant_")
 }
 
+func isValidDorisComment(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func quoteDorisSQLComment(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func isValidDorisDataClassification(s string) bool {
+	switch s {
+	case "", "PUBLIC", "INTERNAL", "CONFIDENTIAL", "PII", "PHI", "PART2_PROTECTED":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidDorisRlsDimension(s string) bool {
+	switch s {
+	case "", "TENANT_ID", "SERVICING_FACILITY", "NAVIGATED_FACILITY", "PROGRAM_KEY":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateDorisDescriptor(t DorisTableDescriptor) bool {
 	if !isValidDorisSQLIdentifier(t.TableName) || !isValidDorisDatabaseScope(t.DatabaseScope) || !isValidDorisSyncTier(t.SyncTier) {
 		return false
+	}
+	if !isValidDorisComment(t.Comment) || !isValidDorisComment(t.Domain) {
+		return false
+	}
+	for _, tag := range t.Tags {
+		if !isValidDorisComment(tag) {
+			return false
+		}
+	}
+	for _, rel := range t.SemanticRelations {
+		if !isValidDorisComment(rel) {
+			return false
+		}
 	}
 	dbName := strings.TrimSpace(t.DatabaseName)
 	if t.DatabaseScope == "GLOBAL_PLATFORM" && (dbName == "" || isReservedDorisGlobalPlatformDatabaseName(dbName)) {
@@ -1029,6 +1115,28 @@ func validateDorisDescriptor(t DorisTableDescriptor) bool {
 		}
 		if c.DefaultValue != "" && (!isValidDorisDefaultValue(c.DefaultValue) || isDorisArrayStructType(c.DorisType)) {
 			return false
+		}
+		if !isValidDorisComment(c.Comment) {
+			return false
+		}
+		if !isValidDorisDataClassification(c.Classification) || !isValidDorisRlsDimension(c.RlsDimension) {
+			return false
+		}
+		for _, tag := range c.Tags {
+			if !isValidDorisComment(tag) {
+				return false
+			}
+		}
+		if c.SemanticRef != nil {
+			if c.SemanticRef.TargetTable != "" && !isValidDorisSQLIdentifier(c.SemanticRef.TargetTable) {
+				return false
+			}
+			if c.SemanticRef.TargetColumn != "" && !isValidDorisSQLIdentifier(c.SemanticRef.TargetColumn) {
+				return false
+			}
+			if !isValidDorisComment(c.SemanticRef.Cardinality) || !isValidDorisComment(c.SemanticRef.Entity) {
+				return false
+			}
 		}
 		colSet[c.ColumnName] = true
 	}
@@ -1574,6 +1682,9 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		} else if c.DefaultValue != "" {
 			line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
 		}
+		if c.Comment != "" {
+			line += " COMMENT " + quoteDorisSQLComment(c.Comment)
+		}
 		bodyLines = append(bodyLines, line)
 	}
 	seenInv := make(map[string]bool)
@@ -1649,6 +1760,11 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		if distCol == "" {
 			distCol = orderedCols[0].ColumnName
 		}
+	}
+	if t.Comment != "" {
+		b.WriteString("COMMENT ")
+		b.WriteString(quoteDorisSQLComment(t.Comment))
+		b.WriteString("\n")
 	}
 	if len(partCols) > 0 {
 		partKind := "LIST"
@@ -1859,6 +1975,9 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		} else if c.DefaultValue != "" {
 			line += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
 		}
+		if c.Comment != "" {
+			line += " COMMENT " + quoteDorisSQLComment(c.Comment)
+		}
 		bodyLines = append(bodyLines, line)
 	}
 	seenInv := make(map[string]bool)
@@ -1943,6 +2062,11 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		if distCol == "" {
 			distCol = orderedCols[0].ColumnName
 		}
+	}
+	if t.Comment != "" {
+		b.WriteString("COMMENT ")
+		b.WriteString(quoteDorisSQLComment(t.Comment))
+		b.WriteString("\n")
 	}
 	if len(partCols) > 0 {
 		partKind := "LIST"
@@ -2062,6 +2186,9 @@ func (t DorisTableDescriptor) BuildIcebergCreateTableSQL(tenantSlug string) stri
 		if !c.Nullable {
 			line += " NOT NULL"
 		}
+		if c.Comment != "" {
+			line += " COMMENT " + quoteDorisSQLComment(c.Comment)
+		}
 		bodyLines = append(bodyLines, line)
 	}
 	partCols := effectiveDorisPartitionCols(t)
@@ -2071,6 +2198,11 @@ func (t DorisTableDescriptor) BuildIcebergCreateTableSQL(tenantSlug string) stri
 	b.WriteString(" (\n")
 	b.WriteString(strings.Join(bodyLines, ",\n"))
 	b.WriteString("\n)\n")
+	if t.Comment != "" {
+		b.WriteString("COMMENT ")
+		b.WriteString(quoteDorisSQLComment(t.Comment))
+		b.WriteString("\n")
+	}
 	if len(partCols) > 0 {
 		b.WriteString("PARTITION BY LIST (")
 		b.WriteString(formatDorisDDLColumnIdentList(partCols))
@@ -2313,6 +2445,9 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("table %q {\n", t.TableName))
 	b.WriteString(fmt.Sprintf("  schema = %s\n", schemaRef))
+	if t.Comment != "" {
+		b.WriteString(fmt.Sprintf("  comment = %s\n", quoteDorisHCLString(t.Comment)))
+	}
 	for _, c := range orderedCols {
 		b.WriteString(fmt.Sprintf("  column %q {\n", c.ColumnName))
 		b.WriteString(fmt.Sprintf("    type = %s\n", dorisTypeToAtlasHCLType(c.DorisType)))
@@ -2643,6 +2778,9 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("table %q {\n", t.TableName))
 	b.WriteString(fmt.Sprintf("  schema = %s\n", schemaRef))
+	if t.Comment != "" {
+		b.WriteString(fmt.Sprintf("  comment = %s\n", quoteDorisHCLString(t.Comment)))
+	}
 	for _, c := range orderedCols {
 		b.WriteString(fmt.Sprintf("  column %q {\n", c.ColumnName))
 		b.WriteString(fmt.Sprintf("    type = %s\n", dorisColumnStarRocksHCLType(c.DorisType, c.IcebergType)))
@@ -2889,6 +3027,9 @@ func (t DorisTableDescriptor) BuildIcebergAtlasHCL(tenantSlug string) string {
 	b.WriteString(fmt.Sprintf("table %q {\n", t.TableName))
 	b.WriteString(fmt.Sprintf("  catalog = %q\n", catalog))
 	b.WriteString(fmt.Sprintf("  schema = %s\n", schemaRef))
+	if t.Comment != "" {
+		b.WriteString(fmt.Sprintf("  comment = %s\n", quoteDorisHCLString(t.Comment)))
+	}
 	for _, c := range orderedCols {
 		b.WriteString(fmt.Sprintf("  column %q {\n", c.ColumnName))
 		b.WriteString(fmt.Sprintf("    type = %s\n", dorisColumnIcebergHCLType(c.DorisType, c.IcebergType)))
@@ -3237,6 +3378,8 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 				}
 			case "catalog":
 				desc.IcebergCatalog = unquoteHCLString(v)
+			case "comment":
+				desc.Comment = unquoteHCLString(v)
 			}
 			if lineEnd < 0 {
 				break
@@ -4090,8 +4233,8 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 		if beforeType == "" || afterType == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeType != afterType || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterType, true)))
+		if beforeType != afterType || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterType, true, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	for _, ac := range after.Columns {
@@ -4161,8 +4304,8 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 		if beforeSR == "" || afterSR == "" {
 			return nil, fmt.Errorf("column %q in table %q has empty DorisType and IcebergType", ac.ColumnName, after.TableName)
 		}
-		if beforeSR != afterSR || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterSR, true)))
+		if beforeSR != afterSR || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterSR, true, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	for _, ac := range after.Columns {
@@ -4339,8 +4482,8 @@ func BuildIcebergAlterTableSQL(before, after DorisTableDescriptor, tenantSlug st
 				Message:    fmt.Sprintf("unsafe Iceberg type evolution on column %q from %q to %q", ac.ColumnName, beforeIce, afterIce),
 			}
 		}
-		if beforeIce != afterIce || bc.Nullable != ac.Nullable {
-			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterIce, false)))
+		if beforeIce != afterIce || bc.Nullable != ac.Nullable || bc.Comment != ac.Comment {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", fullTableName, formatDorisAlterColumnClauseWithComment(ac, afterIce, false, bc.Comment != "" && ac.Comment == "")))
 		}
 	}
 	for _, ac := range after.Columns {
@@ -4767,6 +4910,10 @@ func icebergQualifiedTableName(t DorisTableDescriptor, slug string) string {
 }
 
 func formatDorisAlterColumnClause(c DorisColumnDescriptor, colType string, includeDefaults bool) string {
+	return formatDorisAlterColumnClauseWithComment(c, colType, includeDefaults, false)
+}
+
+func formatDorisAlterColumnClauseWithComment(c DorisColumnDescriptor, colType string, includeDefaults, clearComment bool) string {
 	colIdent := formatDorisDDLColumnIdent(c.ColumnName)
 	clause := fmt.Sprintf("%s %s", colIdent, colType)
 	if !c.Nullable {
@@ -4780,6 +4927,11 @@ func formatDorisAlterColumnClause(c DorisColumnDescriptor, colType string, inclu
 		}
 	} else if includeDefaults && c.DefaultValue != "" {
 		clause += fmt.Sprintf(" DEFAULT %q", c.DefaultValue)
+	}
+	if c.Comment != "" {
+		clause += " COMMENT " + quoteDorisSQLComment(c.Comment)
+	} else if clearComment {
+		clause += ` COMMENT ""`
 	}
 	return clause
 }

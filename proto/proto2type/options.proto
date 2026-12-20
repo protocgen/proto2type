@@ -74,6 +74,16 @@ message TableOptions {
   int32 dynamic_partition_end = 30;
   // Dynamic partition name prefix (e.g. "p").
   string dynamic_partition_prefix = 31;
+
+  // Business or clinical domain for data catalog discovery (e.g. "clinical", "eligibility", "terminology").
+  // Decoded from field 32 on TableOptions (ext 1307) and field 30 on legacy TableMeta (ext 50201).
+  string domain = 32;
+  // Catalog governance tags attached to this table (e.g. "phi:direct", "compliance:hipaa").
+  // Decoded from field 33 on TableOptions (ext 1307) and field 31 on legacy TableMeta (ext 50201).
+  repeated string tags = 33;
+  // Logical table-level semantic relation specs (e.g. "patient_id -> patients.patient_id [N:1] [entity=patient]").
+  // Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).
+  repeated string semantic_relations = 34;
 }
 
 // IndexDef defines a single or composite relational index on a table.
@@ -216,6 +226,46 @@ message ColumnOptions {
   bool identity = 20;
   // Override column nullability in Apache Doris / Iceberg (default: inferred from proto optional/oneof/WKT).
   optional bool doris_nullable = 21;
+
+  // Data sensitivity classification tier (wire-compatible with ColumnMeta.classification = 30).
+  DataClassification classification = 30;
+  // Row-level security scope dimension (wire-compatible with ColumnMeta.rls_dimension = 31).
+  RlsDimension rls_dimension = 31;
+  // Catalog governance tags attached to this column (wire-compatible with ColumnMeta.tags = 32).
+  repeated string tags = 32;
+  // Logical entity / foreign-key relationship (wire-compatible with ColumnMeta.semantic_ref = 33).
+  SemanticRef semantic_ref = 33;
+}
+
+// DataClassification classifies column data sensitivity for catalog governance,
+// lineage taint propagation, and Apache Gravitino `classification:*` tagging.
+enum DataClassification {
+  DATA_CLASSIFICATION_UNSPECIFIED = 0;
+  DATA_CLASSIFICATION_PUBLIC = 1;
+  DATA_CLASSIFICATION_INTERNAL = 2;
+  DATA_CLASSIFICATION_CONFIDENTIAL = 3;
+  DATA_CLASSIFICATION_PII = 4;
+  DATA_CLASSIFICATION_PHI = 5;
+  DATA_CLASSIFICATION_PART2_PROTECTED = 6;
+}
+
+// RlsDimension identifies the row-level security scope dimension represented
+// by a column for BI filtering and Apache Gravitino `rls:*` tagging.
+enum RlsDimension {
+  RLS_DIMENSION_UNSPECIFIED = 0;
+  RLS_DIMENSION_TENANT_ID = 1;
+  RLS_DIMENSION_SERVICING_FACILITY = 2;
+  RLS_DIMENSION_NAVIGATED_FACILITY = 3;
+  RLS_DIMENSION_PROGRAM_KEY = 4;
+}
+
+// SemanticRef declares a logical entity / foreign-key relationship from a
+// column to another table and column across Doris, Iceberg, or PostgreSQL.
+message SemanticRef {
+  string target_table = 1;
+  string target_column = 2;
+  string cardinality = 3;
+  string entity = 4;
 }
 
 // ComputedField defines a derived field that is automatically populated

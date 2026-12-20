@@ -132,6 +132,15 @@ message EligibilityCriterionResult {
 | `storage_vault_name` | `14` | `string` | Per-table override for Doris `"storage_vault_name"` / StarRocks `"storage_volume"` |
 | `iceberg_catalog` | `15` | `string` | Per-table override for Iceberg catalog name |
 | `embedding_dimension` | `16` | `int32` | Positive vector dimension for HNSW `USING ANN` (Doris) / `USING VECTOR` (StarRocks) index. Requires a `DUPLICATE KEY` table (`unique_key_columns` empty) with a non-nullable `ARRAY<FLOAT>` column named `embedding` |
+| `database_name` | `26` | `string` | Physical database name for `GLOBAL_PLATFORM`-scoped tables (e.g. `"candela"`) |
+| `buckets` | `27` | `int32` | Explicit Apache Doris / StarRocks hash bucket count (overrides `AUTO` when `> 0`) |
+| `dynamic_partition_time_unit` | `28` | `string` | Dynamic partition time unit (`"DAY"`, `"WEEK"`, `"MONTH"`, `"YEAR"`, `"HOUR"`) |
+| `dynamic_partition_start` | `29` | `int32` | Dynamic partition start offset relative to current time (e.g. `-365`) |
+| `dynamic_partition_end` | `30` | `int32` | Dynamic partition end offset relative to current time (e.g. `7`) |
+| `dynamic_partition_prefix` | `31` | `string` | Dynamic partition name prefix (default `"p"`) |
+| `domain` | `32` | `string` | Business or clinical domain for data catalog discovery (also decoded from legacy ext `50201` field `30`) |
+| `tags` | `33` | `repeated string` | Catalog governance tags attached to the table (also decoded from legacy ext `50201` field `31`) |
+| `semantic_relations` | `34` | `repeated string` | Logical table-level semantic relation specs (also decoded from legacy ext `50201` field `32`) |
 
 ### `ColumnOptions` Reference (`(proto2type.field).column`)
 
@@ -147,6 +156,19 @@ message EligibilityCriterionResult {
 | `strip_enum_prefix` | `8` | `bool` | Strip the proto enum's screaming-snake prefix before storing in `VARCHAR` / `ARRAY<VARCHAR>` |
 | `column_name` | `9` | `string` | Override the physical SQL column name |
 | `default_value` | `10` | `string` | Explicit SQL `DEFAULT "..."` literal |
+| `doris_nullable` | `21` | `optional bool` | Override column nullability in Apache Doris / Iceberg (default: inferred from proto optional/oneof/WKT) |
+| `classification` | `30` | `DataClassification` | Data sensitivity tier (`PUBLIC`, `INTERNAL`, `CONFIDENTIAL`, `PII`, `PHI`, `PART2_PROTECTED`); wire-identical on legacy ext `50200` field `30` |
+| `rls_dimension` | `31` | `RlsDimension` | Row-level security scope dimension (`TENANT_ID`, `SERVICING_FACILITY`, `NAVIGATED_FACILITY`, `PROGRAM_KEY`); wire-identical on legacy ext `50200` field `31` |
+| `tags` | `32` | `repeated string` | Catalog governance tags attached to the column; wire-identical on legacy ext `50200` field `32` |
+| `semantic_ref` | `33` | `SemanticRef` | Logical entity / foreign-key relationship (`target_table`, `target_column`, `cardinality`, `entity`); wire-identical on legacy ext `50200` field `33` |
+
+### Catalog Comments & Governance Metadata Propagation
+
+- **Leading `.proto` comments** on table messages and leaf fields (including `inline_nested` fields) are normalized to single-line text and copied into `DorisTableDescriptor.Comment` and `DorisColumnDescriptor.Comment`.
+- **SQL DDL**: `BuildDorisCreateTableSQL`, `BuildStarRocksCreateTableSQL`, and `BuildIcebergCreateTableSQL` emit `COMMENT "..."` on both columns and tables (placed after `UNIQUE`/`PRIMARY`/`DUPLICATE KEY` and before `PARTITION BY`). `Build*AlterTableSQL` emits `COMMENT "..."` on `ADD COLUMN` and `MODIFY COLUMN` whenever a column comment is added, updated, or cleared (`COMMENT ""`).
+- **Atlas HCL**: `BuildDorisAtlasHCL`, `BuildStarRocksAtlasHCL`, and `BuildIcebergAtlasHCL` emit standard `comment = "..."` on `table` and `column` blocks (round-tripped by `ParseDorisAtlasHCL`). Custom governance attributes (`domain`, `classification`, `rls_dimension`, `tags`, `semantic_ref`, `semantic_relations`) are intentionally **not** emitted into Atlas HCL so schemas remain strictly compatible with `atlas-doris`.
+- **Go Descriptors**: Non-empty governance and semantic metadata fields are exposed on `DorisTableDescriptor` (`Comment`, `Domain`, `Tags`, `SemanticRelations`), `DorisColumnDescriptor` (`Comment`, `Classification`, `RlsDimension`, `Tags`, `SemanticRef`), and `DorisSemanticRef` (`TargetTable`, `TargetColumn`, `Cardinality`, `Entity`) for downstream catalog sync (e.g. Apache Gravitino).
+- **Isolation**: Governance-only fields on `(proto2type.message).table` / `(proto2type.field).column` (ext `1307`) never turn a Postgres-only message into a Doris table or include an unannotated hydrated field in a strictly-annotated Doris table.
 
 ---
 

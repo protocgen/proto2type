@@ -305,6 +305,9 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 	var b strings.Builder
 	fmt.Fprintf(&b, "table %q {\n", t.TableName)
 	fmt.Fprintf(&b, "  schema = %s\n", schemaRef)
+	if t.Comment != "" {
+		fmt.Fprintf(&b, "  comment = %s\n", quoteHCLString(t.Comment))
+	}
 
 	for _, c := range orderedCols {
 		fmt.Fprintf(&b, "  column %q {\n", c.ColumnName)
@@ -657,6 +660,9 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 	var b strings.Builder
 	fmt.Fprintf(&b, "table %q {\n", t.TableName)
 	fmt.Fprintf(&b, "  schema = %s\n", schemaRef)
+	if t.Comment != "" {
+		fmt.Fprintf(&b, "  comment = %s\n", quoteHCLString(t.Comment))
+	}
 
 	for _, c := range orderedCols {
 		fmt.Fprintf(&b, "  column %q {\n", c.ColumnName)
@@ -915,6 +921,9 @@ func (t DorisTableDescriptor) BuildIcebergAtlasHCL(tenantSlug string) string {
 	fmt.Fprintf(&b, "table %q {\n", t.TableName)
 	fmt.Fprintf(&b, "  catalog = %q\n", catalog)
 	fmt.Fprintf(&b, "  schema = %s\n", schemaRef)
+	if t.Comment != "" {
+		fmt.Fprintf(&b, "  comment = %s\n", quoteHCLString(t.Comment))
+	}
 
 	for _, c := range orderedCols {
 		fmt.Fprintf(&b, "  column %q {\n", c.ColumnName)
@@ -1250,6 +1259,8 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 				}
 			case "catalog":
 				desc.IcebergCatalog = unquoteHCLString(v)
+			case "comment":
+				desc.Comment = unquoteHCLString(v)
 			}
 			if lineEnd < 0 {
 				break
@@ -2105,6 +2116,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(", fmtSprintf, "(\"table %q {\\n\", t.TableName))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"  schema = %s\\n\", schemaRef))")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  comment = %s\\n\", quoteDorisHCLString(t.Comment)))")
+	g.P("\t}")
 	g.P("\tfor _, c := range orderedCols {")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  column %q {\\n\", c.ColumnName))")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    type = %s\\n\", dorisTypeToAtlasHCLType(c.DorisType)))")
@@ -2436,6 +2450,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(", fmtSprintf, "(\"table %q {\\n\", t.TableName))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"  schema = %s\\n\", schemaRef))")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  comment = %s\\n\", quoteDorisHCLString(t.Comment)))")
+	g.P("\t}")
 	g.P("\tfor _, c := range orderedCols {")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  column %q {\\n\", c.ColumnName))")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    type = %s\\n\", dorisColumnStarRocksHCLType(c.DorisType, c.IcebergType)))")
@@ -2683,6 +2700,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\tb.WriteString(", fmtSprintf, "(\"table %q {\\n\", t.TableName))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"  catalog = %q\\n\", catalog))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"  schema = %s\\n\", schemaRef))")
+	g.P("\tif t.Comment != \"\" {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  comment = %s\\n\", quoteDorisHCLString(t.Comment)))")
+	g.P("\t}")
 	g.P("\tfor _, c := range orderedCols {")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"  column %q {\\n\", c.ColumnName))")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    type = %s\\n\", dorisColumnIcebergHCLType(c.DorisType, c.IcebergType)))")
@@ -3042,6 +3062,8 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t}")
 	g.P("\t\t\tcase \"catalog\":")
 	g.P("\t\t\t\tdesc.IcebergCatalog = unquoteHCLString(v)")
+	g.P("\t\t\tcase \"comment\":")
+	g.P("\t\t\t\tdesc.Comment = unquoteHCLString(v)")
 	g.P("\t\t\t}")
 	g.P("\t\t\tif lineEnd < 0 {")
 	g.P("\t\t\t\tbreak")

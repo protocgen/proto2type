@@ -111,6 +111,9 @@ type DorisTableMetaIR struct {
 	DynamicPartitionStart    int32
 	DynamicPartitionEnd      int32
 	DynamicPartitionPrefix   string
+	Domain                   string
+	Tags                     []string
+	SemanticRelations        []string
 	FromLegacyDorisExt       bool
 }
 
@@ -149,7 +152,10 @@ func (m *DorisTableMetaIR) isEmpty() bool {
 		m.DynamicPartitionTimeUnit == "" &&
 		m.DynamicPartitionStart == 0 &&
 		m.DynamicPartitionEnd == 0 &&
-		m.DynamicPartitionPrefix == ""
+		m.DynamicPartitionPrefix == "" &&
+		m.Domain == "" &&
+		len(m.Tags) == 0 &&
+		len(m.SemanticRelations) == 0
 }
 
 // hasDorisSpecificFields reports whether m has any Doris, StarRocks, or Iceberg
@@ -208,6 +214,10 @@ type DorisColumnMetaIR struct {
 	DorisNullable   *bool
 	ForeignKey      *ForeignKeyIR
 	Identity        bool
+	Classification  string
+	RlsDimension    string
+	Tags            []string
+	SemanticRef     *DorisSemanticRef
 }
 
 // hasDorisSpecificFields reports whether m carries any explicit Doris/Iceberg
@@ -272,7 +282,11 @@ func (m *DorisColumnMetaIR) isAllEmpty() bool {
 		!m.Unique &&
 		m.Nullable == nil &&
 		m.ForeignKey == nil &&
-		!m.Identity
+		!m.Identity &&
+		m.Classification == "" &&
+		m.RlsDimension == "" &&
+		len(m.Tags) == 0 &&
+		m.SemanticRef == nil
 }
 
 // normalizeDatabaseScope normalizes raw scope strings or enum names to canonical
@@ -361,6 +375,106 @@ func isValidDynamicPartitionTimeUnit(u string) bool {
 func isValidSyncTier(tier string) bool {
 	switch tier {
 	case "", "WHOLE_TABLE", "MONTHLY_PARTITIONED", "RELEASE_PARTITIONED", "INTERNAL_ONLY", "ICEBERG_ONLY":
+		return true
+	default:
+		return false
+	}
+}
+
+// dataClassificationFromEnumNumber maps DataClassification enum numbers.
+func dataClassificationFromEnumNumber(n uint64) string {
+	switch n {
+	case 0:
+		return ""
+	case 1:
+		return "PUBLIC"
+	case 2:
+		return "INTERNAL"
+	case 3:
+		return "CONFIDENTIAL"
+	case 4:
+		return "PII"
+	case 5:
+		return "PHI"
+	case 6:
+		return "PART2_PROTECTED"
+	default:
+		return fmt.Sprintf("INVALID_DATA_CLASSIFICATION_%d", n)
+	}
+}
+
+// dataClassificationFromProto maps a typed proto2type.DataClassification enum value.
+func dataClassificationFromProto(v proto2typepb.DataClassification) string {
+	switch v {
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_UNSPECIFIED:
+		return ""
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_PUBLIC:
+		return "PUBLIC"
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_INTERNAL:
+		return "INTERNAL"
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_CONFIDENTIAL:
+		return "CONFIDENTIAL"
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_PII:
+		return "PII"
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_PHI:
+		return "PHI"
+	case proto2typepb.DataClassification_DATA_CLASSIFICATION_PART2_PROTECTED:
+		return "PART2_PROTECTED"
+	default:
+		return fmt.Sprintf("INVALID_DATA_CLASSIFICATION_%d", int32(v))
+	}
+}
+
+// isValidDataClassification reports whether s is empty or a recognized DataClassification.
+func isValidDataClassification(s string) bool {
+	switch s {
+	case "", "PUBLIC", "INTERNAL", "CONFIDENTIAL", "PII", "PHI", "PART2_PROTECTED":
+		return true
+	default:
+		return false
+	}
+}
+
+// rlsDimensionFromEnumNumber maps RlsDimension enum numbers.
+func rlsDimensionFromEnumNumber(n uint64) string {
+	switch n {
+	case 0:
+		return ""
+	case 1:
+		return "TENANT_ID"
+	case 2:
+		return "SERVICING_FACILITY"
+	case 3:
+		return "NAVIGATED_FACILITY"
+	case 4:
+		return "PROGRAM_KEY"
+	default:
+		return fmt.Sprintf("INVALID_RLS_DIMENSION_%d", n)
+	}
+}
+
+// rlsDimensionFromProto maps a typed proto2type.RlsDimension enum value.
+func rlsDimensionFromProto(v proto2typepb.RlsDimension) string {
+	switch v {
+	case proto2typepb.RlsDimension_RLS_DIMENSION_UNSPECIFIED:
+		return ""
+	case proto2typepb.RlsDimension_RLS_DIMENSION_TENANT_ID:
+		return "TENANT_ID"
+	case proto2typepb.RlsDimension_RLS_DIMENSION_SERVICING_FACILITY:
+		return "SERVICING_FACILITY"
+	case proto2typepb.RlsDimension_RLS_DIMENSION_NAVIGATED_FACILITY:
+		return "NAVIGATED_FACILITY"
+	case proto2typepb.RlsDimension_RLS_DIMENSION_PROGRAM_KEY:
+		return "PROGRAM_KEY"
+	default:
+		return fmt.Sprintf("INVALID_RLS_DIMENSION_%d", int32(v))
+	}
+}
+
+// isValidRlsDimension reports whether s is empty or a recognized RlsDimension.
+func isValidRlsDimension(s string) bool {
+	switch s {
+	case "", "TENANT_ID", "SERVICING_FACILITY", "NAVIGATED_FACILITY", "PROGRAM_KEY":
 		return true
 	default:
 		return false
@@ -746,6 +860,11 @@ func mergeTableMeta(dst, src *DorisTableMetaIR) {
 	if dst.DynamicPartitionPrefix == "" && src.DynamicPartitionPrefix != "" {
 		dst.DynamicPartitionPrefix = src.DynamicPartitionPrefix
 	}
+	if dst.Domain == "" && src.Domain != "" {
+		dst.Domain = src.Domain
+	}
+	dst.Tags = mergeUniqueStrings(dst.Tags, src.Tags)
+	dst.SemanticRelations = mergeUniqueStrings(dst.SemanticRelations, src.SemanticRelations)
 	for _, fk := range src.ForeignKeys {
 		exists := false
 		for _, existing := range dst.ForeignKeys {
@@ -894,6 +1013,9 @@ func extractDorisTableMeta(msg *protogen.Message) *DorisTableMetaIR {
 			DynamicPartitionStart:    t.GetDynamicPartitionStart(),
 			DynamicPartitionEnd:      t.GetDynamicPartitionEnd(),
 			DynamicPartitionPrefix:   strings.TrimSpace(t.GetDynamicPartitionPrefix()),
+			Domain:                   strings.TrimSpace(t.GetDomain()),
+			Tags:                     mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetTags())),
+			SemanticRelations:        mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetSemanticRelations())),
 		}
 		if !out.isEmpty() {
 			typedOut = out
@@ -925,6 +1047,8 @@ func extractDorisTableMeta(msg *protogen.Message) *DorisTableMetaIR {
 		wireOut.DuplicateKeyColumns = mergeUniqueStrings(nil, wireOut.DuplicateKeyColumns)
 		wireOut.ReaderServices = mergeUniqueStrings(nil, wireOut.ReaderServices)
 		wireOut.PrimaryKeyFields = mergeUniqueStrings(nil, wireOut.PrimaryKeyFields)
+		wireOut.Tags = mergeUniqueStrings(nil, wireOut.Tags)
+		wireOut.SemanticRelations = mergeUniqueStrings(nil, wireOut.SemanticRelations)
 	}
 	return wireOut
 }
@@ -1261,6 +1385,79 @@ func parseCheckDefBytes(b []byte) CheckDefIR {
 		b = b[m:]
 	}
 	return chk
+}
+
+// parseSemanticRefBytes decodes a serialized SemanticRef message into *DorisSemanticRef.
+func parseSemanticRefBytes(b []byte) *DorisSemanticRef {
+	sr := &DorisSemanticRef{}
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			break
+		}
+		b = b[n:]
+		switch num {
+		case 1: // string target_table = 1
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					sr.TargetTable = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 2: // string target_column = 2
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					sr.TargetColumn = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 3: // string cardinality = 3
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					sr.Cardinality = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 4: // string entity = 4
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					sr.Entity = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		}
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			break
+		}
+		b = b[m:]
+	}
+	if sr.TargetTable == "" && sr.TargetColumn == "" && sr.Cardinality == "" && sr.Entity == "" {
+		return nil
+	}
+	return sr
+}
+
+// semanticRefFromProto converts a protobuf SemanticRef option message into a DorisSemanticRef,
+// returning nil if sr is nil or all of its fields are empty.
+func semanticRefFromProto(sr *proto2typepb.SemanticRef) *DorisSemanticRef {
+	if sr == nil {
+		return nil
+	}
+	out := &DorisSemanticRef{
+		TargetTable:  strings.TrimSpace(sr.GetTargetTable()),
+		TargetColumn: strings.TrimSpace(sr.GetTargetColumn()),
+		Cardinality:  strings.TrimSpace(sr.GetCardinality()),
+		Entity:       strings.TrimSpace(sr.GetEntity()),
+	}
+	if out.TargetTable == "" && out.TargetColumn == "" && out.Cardinality == "" && out.Entity == "" {
+		return nil
+	}
+	return out
 }
 
 // parseForeignKeyBytes decodes a serialized ForeignKey message into *ForeignKeyIR.
@@ -1659,7 +1856,7 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 30: // int32 dynamic_partition_end = 30 (TableOptions 1307)
+		case 30: // int32 dynamic_partition_end = 30 (1307) OR string domain = 30 (50201)
 			if includeVaultAndCatalog && typ == protowire.VarintType {
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
 					if val, ok := decodeVarintInt32(v); ok {
@@ -1668,11 +1865,61 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.Domain = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
 			}
-		case 31: // string dynamic_partition_prefix = 31 (TableOptions 1307)
+		case 31: // string dynamic_partition_prefix = 31 (1307) OR repeated string tags = 31 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.DynamicPartitionPrefix = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.Tags = mergeUniqueStrings(dst.Tags, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 32: // string domain = 32 (1307) OR repeated string foreign_keys/semantic_relations = 32 (50201)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.Domain = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.SemanticRelations = mergeUniqueStrings(dst.SemanticRelations, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 33: // repeated string tags = 33 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.Tags = mergeUniqueStrings(dst.Tags, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 34: // repeated string semantic_relations = 34 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.SemanticRelations = mergeUniqueStrings(dst.SemanticRelations, []string{s})
+					}
 					b = b[m:]
 					continue
 				}
@@ -1781,6 +2028,17 @@ func mergeColumnMeta(dst, src *DorisColumnMetaIR) {
 	if !dst.Identity && src.Identity {
 		dst.Identity = true
 	}
+	if dst.Classification == "" && src.Classification != "" {
+		dst.Classification = src.Classification
+	}
+	if dst.RlsDimension == "" && src.RlsDimension != "" {
+		dst.RlsDimension = src.RlsDimension
+	}
+	dst.Tags = mergeUniqueStrings(dst.Tags, src.Tags)
+	if dst.SemanticRef == nil && src.SemanticRef != nil {
+		srCopy := *src.SemanticRef
+		dst.SemanticRef = &srCopy
+	}
 }
 
 // extractDorisColumnMeta extracts Doris/Iceberg and shared column metadata from a field's
@@ -1852,6 +2110,10 @@ func extractColumnMetaInternal(field *protogen.Field, includePostgres bool) *Dor
 			DorisNullable:   dorisNullable,
 			ForeignKey:      fk,
 			Identity:        c.GetIdentity(),
+			Classification:  dataClassificationFromProto(c.GetClassification()),
+			RlsDimension:    rlsDimensionFromProto(c.GetRlsDimension()),
+			Tags:            mergeUniqueStrings(nil, trimNonEmptyStrings(c.GetTags())),
+			SemanticRef:     semanticRefFromProto(c.GetSemanticRef()),
 		}
 		if !out.isAllEmpty() {
 			typedOut = out
@@ -2243,6 +2505,42 @@ func parseColumnMetaBytesWithKind(b []byte, dst *DorisColumnMetaIR, isLegacy boo
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
 					bv := v != 0
 					dst.DorisNullable = &bv
+					b = b[m:]
+					continue
+				}
+			}
+		case 30: // DataClassification classification = 30 (ext 1307 and legacy ext 50200)
+			if typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.Classification = dataClassificationFromEnumNumber(v)
+					b = b[m:]
+					continue
+				}
+			}
+		case 31: // RlsDimension rls_dimension = 31 (ext 1307 and legacy ext 50200)
+			if typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.RlsDimension = rlsDimensionFromEnumNumber(v)
+					b = b[m:]
+					continue
+				}
+			}
+		case 32: // repeated string tags = 32 (ext 1307 and legacy ext 50200)
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.Tags = mergeUniqueStrings(dst.Tags, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 33: // SemanticRef semantic_ref = 33 (ext 1307 and legacy ext 50200)
+			if typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if sr := parseSemanticRefBytes(v); sr != nil {
+						dst.SemanticRef = sr
+					}
 					b = b[m:]
 					continue
 				}
