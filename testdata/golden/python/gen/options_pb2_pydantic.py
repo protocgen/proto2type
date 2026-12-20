@@ -7,6 +7,28 @@ from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class DataClassification(str, Enum):
+    """DataClassification classifies column data sensitivity for catalog governance,
+lineage taint propagation, and Apache Gravitino `classification:*` tagging."""
+
+    public = 'public'
+    internal = 'internal'
+    confidential = 'confidential'
+    pii = 'pii'
+    phi = 'phi'
+    part2protected = 'part2protected'
+
+
+class RlsDimension(str, Enum):
+    """RlsDimension identifies the row-level security scope dimension represented
+by a column for BI filtering and Apache Gravitino `rls:*` tagging."""
+
+    tenantid = 'tenantid'
+    servicingfacility = 'servicingfacility'
+    navigatedfacility = 'navigatedfacility'
+    programkey = 'programkey'
+
+
 class OptionalBool(str, Enum):
 
     true = 'true'
@@ -150,6 +172,9 @@ metadata on a message. Wire-compatible with legacy table metadata extension 5020
     dynamic_partition_start: int = Field(default=0, description='Dynamic partition start offset relative to current time (e.g. -365).')
     dynamic_partition_end: int = Field(default=0, description='Dynamic partition end offset relative to current time (e.g. 7).')
     dynamic_partition_prefix: str = Field(default='', description='Dynamic partition name prefix (e.g. \"p\").')
+    domain: str = Field(default='', description='Business or clinical domain for data catalog discovery (e.g. \"clinical\", \"eligibility\", \"terminology\"). Decoded from field 32 on TableOptions (ext 1307) and field 30 on legacy TableMeta (ext 50201).')
+    tags: list[str] = Field(default_factory=list, description='Catalog governance tags attached to this table (e.g. \"phi:direct\", \"compliance:hipaa\"). Decoded from field 33 on TableOptions (ext 1307) and field 31 on legacy TableMeta (ext 50201).')
+    semantic_relations: list[str] = Field(default_factory=list, description='Logical table-level semantic relation specs (e.g. \"patient_id -> patients.patient_id [N:1] [entity=patient]\"). Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).')
 
 
 def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: list[str]) -> None:
@@ -218,6 +243,12 @@ def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: 
             dst.dynamic_partition_end = src.dynamic_partition_end
         elif path == "dynamic_partition_prefix":
             dst.dynamic_partition_prefix = src.dynamic_partition_prefix
+        elif path == "domain":
+            dst.domain = src.domain
+        elif path == "tags":
+            dst.tags = copy.deepcopy(src.tags)
+        elif path == "semantic_relations":
+            dst.semantic_relations = copy.deepcopy(src.semantic_relations)
 
 class MessageOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -276,6 +307,30 @@ def apply_field_mask_computed_field(dst: ComputedField, src: ComputedField, path
         elif path == "transform":
             dst.transform = src.transform
 
+class SemanticRef(BaseModel):
+    """SemanticRef declares a logical entity / foreign-key relationship from a
+column to another table and column across Doris, Iceberg, or PostgreSQL."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    target_table: str = ''
+    target_column: str = ''
+    cardinality: str = ''
+    entity: str = ''
+
+
+def apply_field_mask_semantic_ref(dst: SemanticRef, src: SemanticRef, paths: list[str]) -> None:
+    """Copies fields from src to dst based on the given paths."""
+    import copy
+    for path in paths:
+        if path == "target_table":
+            dst.target_table = src.target_table
+        elif path == "target_column":
+            dst.target_column = src.target_column
+        elif path == "cardinality":
+            dst.cardinality = src.cardinality
+        elif path == "entity":
+            dst.entity = src.entity
+
 class ColumnOptions(BaseModel):
     """ColumnOptions defines Apache Doris 4.x and Apache Iceberg lakehouse column
 metadata on a field. Wire-compatible with legacy column metadata extension 50200."""
@@ -302,6 +357,10 @@ metadata on a field. Wire-compatible with legacy column metadata extension 50200
     postgres_type: str = Field(default='', description='Alias for sql_type: explicit PostgreSQL SQL type override (e.g. \"VARCHAR(64)\", \"NUMERIC(18, 4)\").')
     identity: bool = Field(default=False, description='Generate column as a SQL-standard PostgreSQL identity column (GENERATED ALWAYS AS IDENTITY).')
     doris_nullable: bool | None = Field(default=None, description='Override column nullability in Apache Doris / Iceberg (default: inferred from proto optional/oneof/WKT).')
+    classification: DataClassification | None = Field(default=None, description='Data sensitivity classification tier (wire-compatible with ColumnMeta.classification = 30).')
+    rls_dimension: RlsDimension | None = Field(default=None, description='Row-level security scope dimension (wire-compatible with ColumnMeta.rls_dimension = 31).')
+    tags: list[str] = Field(default_factory=list, description='Catalog governance tags attached to this column (wire-compatible with ColumnMeta.tags = 32).')
+    semantic_ref: SemanticRef | None = Field(default=None, description='Logical entity / foreign-key relationship (wire-compatible with ColumnMeta.semantic_ref = 33).')
 
 
 def apply_field_mask_column_options(dst: ColumnOptions, src: ColumnOptions, paths: list[str]) -> None:
@@ -350,6 +409,14 @@ def apply_field_mask_column_options(dst: ColumnOptions, src: ColumnOptions, path
             dst.identity = src.identity
         elif path == "doris_nullable":
             dst.doris_nullable = src.doris_nullable
+        elif path == "classification":
+            dst.classification = src.classification
+        elif path == "rls_dimension":
+            dst.rls_dimension = src.rls_dimension
+        elif path == "tags":
+            dst.tags = copy.deepcopy(src.tags)
+        elif path == "semantic_ref":
+            dst.semantic_ref = copy.deepcopy(src.semantic_ref)
 
 class FieldOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -412,6 +479,7 @@ TableOptions.model_rebuild()
 MessageOptions.model_rebuild()
 ForeignKey.model_rebuild()
 ComputedField.model_rebuild()
+SemanticRef.model_rebuild()
 ColumnOptions.model_rebuild()
 FieldOptions.model_rebuild()
 
@@ -419,6 +487,7 @@ __all__ = [
     'CheckDef',
     'ColumnOptions',
     'ComputedField',
+    'DataClassification',
     'FieldOptions',
     'ForeignKey',
     'ForeignKeyDef',
@@ -426,6 +495,8 @@ __all__ = [
     'IndexDefIndexPart',
     'MessageOptions',
     'OptionalBool',
+    'RlsDimension',
+    'SemanticRef',
     'TableOptions',
 ]
 

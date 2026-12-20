@@ -500,6 +500,7 @@ message PatientRecord {
 | File suffixes | `_doris.type.go` (Go), `_doris.sql` / `_doris.hcl` (Doris 4.x DDL & HCL), `_starrocks.sql` / `_starrocks.hcl` (StarRocks 4.x DDL & HCL), `_iceberg.sql` / `_iceberg.hcl` (Iceberg DDL & HCL) |
 | Row scanning | `TableName()`, `Columns()`, `Values()`, `ScanRow(scanner)`, `Scan<Name>Proto(scanner)`, `<Name>ProtoValues(m)` |
 | DDL & HCL helpers | `<Name>DorisTable()`, `DorisTableDescriptor.BuildDorisCreateTableSQL(tenantSlug, buckets)`, `BuildStarRocksCreateTableSQL(tenantSlug, buckets)`, `BuildIcebergCreateTableSQL(tenantSlug)`, `BuildDorisAtlasHCL(tenantSlug, buckets)`, `BuildStarRocksAtlasHCL(tenantSlug, buckets)`, `BuildIcebergAtlasHCL(tenantSlug)`, `ParseDorisAtlasHCL(hclContent)` |
+| Catalog metadata | Leading `.proto` message/field comments propagate to SQL `COMMENT "..."` and Atlas HCL `comment = "..."`; table `domain`/`tags`/`semantic_relations` and column `classification`/`rls_dimension`/`tags`/`semantic_ref` are exposed on `DorisTableDescriptor` / `DorisColumnDescriptor` / `DorisSemanticRef` (ext `1307` and legacy `50200`/`50201`) |
 | Evolution linter | `LintDorisTableEvolution(oldTable, newTable)`, `ValidateDorisTableEvolution(oldTable, newTable)`, `LintDorisSchemaEvolution(oldTables, newTables)`, `DorisTableDescriptor.LintEvolution(newTable)` |
 | Inline nested | `inline_nested = true` recursively flattens child message columns |
 | Converters | `ToProto()` / `FromProto()` |

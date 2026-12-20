@@ -67,6 +67,15 @@ import (
 func toRuntimeDesc(p genpkg.DorisTableDescriptor) DorisTableDescriptor {
 	cols := make([]DorisColumnDescriptor, len(p.Columns))
 	for i, c := range p.Columns {
+		var sr *DorisSemanticRef
+		if c.SemanticRef != nil {
+			sr = &DorisSemanticRef{
+				TargetTable:  c.SemanticRef.TargetTable,
+				TargetColumn: c.SemanticRef.TargetColumn,
+				Cardinality:  c.SemanticRef.Cardinality,
+				Entity:       c.SemanticRef.Entity,
+			}
+		}
 		cols[i] = DorisColumnDescriptor{
 			ColumnName:      c.ColumnName,
 			ProtoFieldName:  c.ProtoFieldName,
@@ -80,6 +89,10 @@ func toRuntimeDesc(p genpkg.DorisTableDescriptor) DorisTableDescriptor {
 			StripEnumPrefix: c.StripEnumPrefix,
 			DefaultValue:    c.DefaultValue,
 			Comment:         c.Comment,
+			Classification:  c.Classification,
+			RlsDimension:    c.RlsDimension,
+			Tags:            append([]string(nil), c.Tags...),
+			SemanticRef:     sr,
 		}
 	}
 	idxs := make([]DorisIndexDescriptor, len(p.Indexes))
@@ -124,11 +137,16 @@ func toRuntimeDesc(p genpkg.DorisTableDescriptor) DorisTableDescriptor {
 		ReaderServices:           append([]string(nil), p.ReaderServices...),
 		Buckets:                  p.Buckets,
 		AutoBuckets:              p.AutoBuckets,
+		DynamicPartitionDisabled: p.DynamicPartitionDisabled,
 		DynamicPartitionTimeUnit: p.DynamicPartitionTimeUnit,
 		DynamicPartitionStart:    p.DynamicPartitionStart,
 		DynamicPartitionEnd:      p.DynamicPartitionEnd,
 		DynamicPartitionPrefix:   p.DynamicPartitionPrefix,
 		EnableMoW:                p.EnableMoW,
+		Comment:                  p.Comment,
+		Domain:                   p.Domain,
+		Tags:                     append([]string(nil), p.Tags...),
+		SemanticRelations:        append([]string(nil), p.SemanticRelations...),
 		Indexes:                  idxs,
 		Columns:                  cols,
 	}
@@ -331,6 +349,52 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 				"\"dynamic_partition.buckets\" = \"3\"",
 			},
 		},
+		{
+			name: "catalog_metadata_and_special_comments",
+			desc: genpkg.DorisTableDescriptor{
+				TableName:         "patient_records",
+				DatabaseScope:     "TENANT",
+				SyncTier:          "WHOLE_TABLE",
+				UniqueKeyColumns:  []string{"tenant_id", "patient_id"},
+				Domain:            "clinical",
+				Tags:              []string{"compliance:hipaa", "tier:gold"},
+				SemanticRelations: []string{"tenant_id -> tenants.tenant_id [N:1] [entity=tenant]"},
+				Comment:           "Patient \"core\" table — path C:\\data ${var} %{dir}",
+				Columns: []genpkg.DorisColumnDescriptor{
+					{
+						ColumnName:     "tenant_id",
+						DorisType:      "VARCHAR(64)",
+						Nullable:       false,
+						IsUniqueKey:    true,
+						Classification: "INTERNAL",
+						RlsDimension:   "TENANT_ID",
+						Comment:        "Owning tenant \"slug\" — ${env}",
+					},
+					{
+						ColumnName:     "patient_id",
+						DorisType:      "VARCHAR(64)",
+						Nullable:       false,
+						IsUniqueKey:    true,
+						Classification: "PHI",
+						Tags:           []string{"identifier:mrn"},
+						SemanticRef: &genpkg.DorisSemanticRef{
+							TargetTable:  "patients",
+							TargetColumn: "patient_id",
+							Cardinality:  "N:1",
+							Entity:       "patient",
+						},
+						Comment: "Canonical patient ID (escaped \\ and %{fmt})",
+					},
+				},
+			},
+			slug:    "acme",
+			buckets: 4,
+			wantInSR: []string{
+				"COMMENT \"Patient \\\"core\\\" table — path C:\\\\data ${var} %{dir}\"",
+				"tenant_id VARCHAR(64) NOT NULL COMMENT \"Owning tenant \\\"slug\\\" — ${env}\"",
+				"patient_id VARCHAR(64) NOT NULL COMMENT \"Canonical patient ID (escaped \\\\ and %{fmt})\"",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -398,7 +462,222 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 			if pluginIceSQL != rtIceSQL {
 				t.Errorf("BuildIcebergCreateTableSQL mismatch:\n--- plugin ---\n%s\n--- runtime ---\n%s", pluginIceSQL, rtIceSQL)
 			}
+
+			pluginIceHCL := tc.desc.BuildIcebergAtlasHCL(tc.slug)
+			rtIceHCL := rtDesc.BuildIcebergAtlasHCL(tc.slug)
+			if pluginIceHCL != rtIceHCL {
+				t.Errorf("BuildIcebergAtlasHCL mismatch:\n--- plugin ---\n%s\n--- runtime ---\n%s", pluginIceHCL, rtIceHCL)
+			}
+
+			if !tc.wantEmpty && tc.desc.Comment != "" {
+				for _, pair := range []struct {
+					label string
+					hcl   string
+				}{
+					{"doris", rtDorisHCL},
+					{"starrocks", rtSRHCL},
+					{"iceberg", rtIceHCL},
+				} {
+					if pair.hcl == "" {
+						continue
+					}
+					parsed, pErr := ParseDorisAtlasHCL(pair.hcl)
+					if pErr != nil || len(parsed) != 1 {
+						t.Fatalf("%s ParseDorisAtlasHCL failed: err=%v, len=%d\n%s", pair.label, pErr, len(parsed), pair.hcl)
+					}
+					if parsed[0].Comment != tc.desc.Comment {
+						t.Errorf("%s HCL table comment round-trip = %q, want %q", pair.label, parsed[0].Comment, tc.desc.Comment)
+					}
+					for i, wantCol := range tc.desc.Columns {
+						if parsed[0].Columns[i].Comment != wantCol.Comment {
+							t.Errorf("%s HCL col[%d] (%s) comment round-trip = %q, want %q", pair.label, i, wantCol.ColumnName, parsed[0].Columns[i].Comment, wantCol.Comment)
+						}
+					}
+				}
+			}
 		})
+	}
+
+	// AlterTableSQL comment add / update / clear / new-column parity across Doris, StarRocks, and Iceberg.
+	baseAlter := genpkg.DorisTableDescriptor{
+		TableName:        "patient_notes",
+		DatabaseScope:    "TENANT",
+		SyncTier:         "WHOLE_TABLE",
+		UniqueKeyColumns: []string{"tenant_id", "note_id"},
+		Columns: []genpkg.DorisColumnDescriptor{
+			{ColumnName: "tenant_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+			{ColumnName: "note_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true, Comment: "Old note"},
+			{ColumnName: "author", DorisType: "VARCHAR(64)", Nullable: true, Comment: "Remove me"},
+			{ColumnName: "body", DorisType: "VARCHAR(256)", Nullable: true},
+			{ColumnName: "category", DorisType: "VARCHAR(32)", Nullable: true, Comment: "Old cat"},
+		},
+	}
+	nextAlter := genpkg.DorisTableDescriptor{
+		TableName:        "patient_notes",
+		DatabaseScope:    "TENANT",
+		SyncTier:         "WHOLE_TABLE",
+		UniqueKeyColumns: []string{"tenant_id", "note_id"},
+		Columns: []genpkg.DorisColumnDescriptor{
+			{ColumnName: "tenant_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+			{ColumnName: "note_id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true, Comment: "Updated \"doc\" — v2"},
+			{ColumnName: "author", DorisType: "VARCHAR(64)", Nullable: true},
+			{ColumnName: "body", DorisType: "VARCHAR(256)", Nullable: true, Comment: "Added doc"},
+			{ColumnName: "category", DorisType: "VARCHAR(64)", Nullable: true, Comment: "Widened cat"},
+			{ColumnName: "summary", DorisType: "VARCHAR(128)", Nullable: true, Comment: "Short summary"},
+		},
+	}
+	rtBaseAlter := toRuntimeDesc(baseAlter)
+	rtNextAlter := toRuntimeDesc(nextAlter)
+	for _, eng := range []struct {
+		name string
+		plug func(genpkg.DorisTableDescriptor, genpkg.DorisTableDescriptor, string) ([]string, error)
+		rt   func(DorisTableDescriptor, DorisTableDescriptor, string) ([]string, error)
+	}{
+		{"doris", genpkg.BuildDorisAlterTableSQL, BuildDorisAlterTableSQL},
+		{"starrocks", genpkg.BuildStarRocksAlterTableSQL, BuildStarRocksAlterTableSQL},
+		{"iceberg", genpkg.BuildIcebergAlterTableSQL, BuildIcebergAlterTableSQL},
+	} {
+		pStmts, pErr := eng.plug(baseAlter, nextAlter, "acme")
+		rStmts, rErr := eng.rt(rtBaseAlter, rtNextAlter, "acme")
+		if pErr != nil || rErr != nil {
+			t.Fatalf("%s AlterTableSQL unexpected error: plugin=%v runtime=%v", eng.name, pErr, rErr)
+		}
+		if !reflect.DeepEqual(pStmts, rStmts) {
+			t.Errorf("%s AlterTableSQL mismatch:\nplugin=%v\nruntime=%v", eng.name, pStmts, rStmts)
+		}
+		joined := strings.Join(pStmts, "\n")
+		var wants []string
+		if eng.name == "starrocks" {
+			wants = []string{
+				"MODIFY COLUMN note_id COMMENT \"Updated \\\"doc\\\" — v2\";",
+				"MODIFY COLUMN author COMMENT \"\";",
+				"MODIFY COLUMN body COMMENT \"Added doc\";",
+				"MODIFY COLUMN category VARCHAR(64) COMMENT \"Widened cat\";",
+				"ADD COLUMN summary VARCHAR(128) COMMENT \"Short summary\";",
+			}
+		} else {
+			wants = []string{
+				"MODIFY COLUMN note_id VARCHAR(64) NOT NULL COMMENT \"Updated \\\"doc\\\" — v2\";",
+				"MODIFY COLUMN author VARCHAR(64) COMMENT \"\";",
+				"MODIFY COLUMN body VARCHAR(256) COMMENT \"Added doc\";",
+				"MODIFY COLUMN category VARCHAR(64) COMMENT \"Widened cat\";",
+				"ADD COLUMN summary VARCHAR(128) COMMENT \"Short summary\";",
+			}
+		}
+		for _, want := range wants {
+			if !strings.Contains(joined, want) {
+				t.Errorf("%s AlterTableSQL missing %q in:\n%s", eng.name, want, joined)
+			}
+		}
+	}
+
+	// Table-level comment add / update / clear parity across AlterTableSQL and SchemaMigrationSQL.
+	tblCommentCases := []struct {
+		name          string
+		beforeComment string
+		afterComment  string
+		wantDoris     string
+		wantSR        string
+		wantIce       string
+	}{
+		{
+			name:          "add",
+			beforeComment: "",
+			afterComment:  "Table \"desc\"",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"Table \\\"desc\\\"\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"Table \\\"desc\\\"\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"Table \\\"desc\\\"\");",
+		},
+		{
+			name:          "update",
+			beforeComment: "Old",
+			afterComment:  "New",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"New\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"New\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"New\");",
+		},
+		{
+			name:          "clear",
+			beforeComment: "Old",
+			afterComment:  "",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"\");",
+		},
+	}
+	for _, tc := range tblCommentCases {
+		b := baseAlter
+		a := baseAlter
+		b.Comment = tc.beforeComment
+		a.Comment = tc.afterComment
+		rb := toRuntimeDesc(b)
+		ra := toRuntimeDesc(a)
+
+		for _, eng := range []struct {
+			name     string
+			want     string
+			plugAlt  func(genpkg.DorisTableDescriptor, genpkg.DorisTableDescriptor, string) ([]string, error)
+			rtAlt    func(DorisTableDescriptor, DorisTableDescriptor, string) ([]string, error)
+			plugMigr func([]genpkg.DorisTableDescriptor, []genpkg.DorisTableDescriptor, string) ([]string, error)
+			rtMigr   func([]DorisTableDescriptor, []DorisTableDescriptor, string) ([]string, error)
+		}{
+			{
+				name:    "doris",
+				want:    tc.wantDoris,
+				plugAlt: genpkg.BuildDorisAlterTableSQL,
+				rtAlt:   BuildDorisAlterTableSQL,
+				plugMigr: func(before, after []genpkg.DorisTableDescriptor, slug string) ([]string, error) {
+					return genpkg.BuildDorisSchemaMigrationSQL(before, after, slug, 4)
+				},
+				rtMigr: func(before, after []DorisTableDescriptor, slug string) ([]string, error) {
+					return BuildDorisSchemaMigrationSQL(before, after, slug, 4)
+				},
+			},
+			{
+				name:    "starrocks",
+				want:    tc.wantSR,
+				plugAlt: genpkg.BuildStarRocksAlterTableSQL,
+				rtAlt:   BuildStarRocksAlterTableSQL,
+				plugMigr: func(before, after []genpkg.DorisTableDescriptor, slug string) ([]string, error) {
+					return genpkg.BuildStarRocksSchemaMigrationSQL(before, after, slug, 4)
+				},
+				rtMigr: func(before, after []DorisTableDescriptor, slug string) ([]string, error) {
+					return BuildStarRocksSchemaMigrationSQL(before, after, slug, 4)
+				},
+			},
+			{
+				name:     "iceberg",
+				want:     tc.wantIce,
+				plugAlt:  genpkg.BuildIcebergAlterTableSQL,
+				rtAlt:    BuildIcebergAlterTableSQL,
+				plugMigr: genpkg.BuildIcebergSchemaMigrationSQL,
+				rtMigr:   BuildIcebergSchemaMigrationSQL,
+			},
+		} {
+			pAlt, pAltErr := eng.plugAlt(b, a, "acme")
+			rAlt, rAltErr := eng.rtAlt(rb, ra, "acme")
+			if pAltErr != nil || rAltErr != nil {
+				t.Fatalf("%s/%s AlterTableSQL unexpected error: plugin=%v runtime=%v", eng.name, tc.name, pAltErr, rAltErr)
+			}
+			if !reflect.DeepEqual(pAlt, rAlt) {
+				t.Errorf("%s/%s AlterTableSQL parity mismatch:\nplugin=%v\nruntime=%v", eng.name, tc.name, pAlt, rAlt)
+			}
+			if wantSlice := []string{eng.want}; !reflect.DeepEqual(pAlt, wantSlice) {
+				t.Errorf("%s/%s AlterTableSQL = %v, want %v", eng.name, tc.name, pAlt, wantSlice)
+			}
+
+			pMigr, pMigrErr := eng.plugMigr([]genpkg.DorisTableDescriptor{b}, []genpkg.DorisTableDescriptor{a}, "acme")
+			rMigr, rMigrErr := eng.rtMigr([]DorisTableDescriptor{rb}, []DorisTableDescriptor{ra}, "acme")
+			if pMigrErr != nil || rMigrErr != nil {
+				t.Fatalf("%s/%s SchemaMigrationSQL unexpected error: plugin=%v runtime=%v", eng.name, tc.name, pMigrErr, rMigrErr)
+			}
+			if !reflect.DeepEqual(pMigr, rMigr) {
+				t.Errorf("%s/%s SchemaMigrationSQL parity mismatch:\nplugin=%v\nruntime=%v", eng.name, tc.name, pMigr, rMigr)
+			}
+			if wantSlice := []string{eng.want}; !reflect.DeepEqual(pMigr, wantSlice) {
+				t.Errorf("%s/%s SchemaMigrationSQL = %v, want %v", eng.name, tc.name, pMigr, wantSlice)
+			}
+		}
 	}
 
 	evolutionCases := []struct {
@@ -1494,5 +1773,488 @@ func TestRound2CodeRabbitFixes_DorisDDLAndHCLAndCodegen(t *testing.T) {
 	posStartGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: append(append([]*descriptorpb.FileDescriptorProto{}, deps...), posStartFDP)}, []string{"llm_spans.proto"})
 	if err := NewRunner().GenerateFile(posStartGen, posStartGen.Files[len(deps)], &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err == nil {
 		t.Errorf("expected codegen error for positive dynamic_partition_start")
+	}
+}
+
+func buildCatalogMetadataWire50201MsgOpts() *descriptorpb.MessageOptions {
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendString(b, "clinical_encounters")
+	b = protowire.AppendTag(b, 2, protowire.VarintType)
+	b = protowire.AppendVarint(b, 5) // GLOBAL_PLATFORM
+	b = protowire.AppendTag(b, 3, protowire.VarintType)
+	b = protowire.AppendVarint(b, 1) // WHOLE_TABLE
+	for _, uk := range []string{"tenant_id", "encounter_id"} {
+		b = protowire.AppendTag(b, 4, protowire.BytesType)
+		b = protowire.AppendString(b, uk)
+	}
+	b = protowire.AppendTag(b, 16, protowire.BytesType)
+	b = protowire.AppendString(b, "analytics")
+	b = protowire.AppendTag(b, 17, protowire.VarintType)
+	b = protowire.AppendVarint(b, 6)
+	b = protowire.AppendTag(b, 30, protowire.BytesType)
+	b = protowire.AppendString(b, "clinical")
+	for _, tag := range []string{"compliance:hipaa", "tier:silver"} {
+		b = protowire.AppendTag(b, 31, protowire.BytesType)
+		b = protowire.AppendString(b, tag)
+	}
+	b = protowire.AppendTag(b, 32, protowire.BytesType)
+	b = protowire.AppendString(b, "patient_id -> patients.patient_id [N:1] [entity=patient]")
+
+	mo := &descriptorpb.MessageOptions{}
+	mo.ProtoReflect().SetUnknown(buildWireExtension(legacyTableMetaExtensionNumber, b))
+	return mo
+}
+
+func buildCatalogMetadataWire50200ColOpts(dorisType, iceType string, isUK bool, classNum, rlsNum uint64, tags []string, sr *DorisSemanticRef) *descriptorpb.FieldOptions {
+	var b []byte
+	if dorisType != "" {
+		b = protowire.AppendTag(b, 1, protowire.BytesType)
+		b = protowire.AppendString(b, dorisType)
+	}
+	if iceType != "" {
+		b = protowire.AppendTag(b, 2, protowire.BytesType)
+		b = protowire.AppendString(b, iceType)
+	}
+	if isUK {
+		b = protowire.AppendTag(b, 4, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
+	if classNum != 0 {
+		b = protowire.AppendTag(b, 30, protowire.VarintType)
+		b = protowire.AppendVarint(b, classNum)
+	}
+	if rlsNum != 0 {
+		b = protowire.AppendTag(b, 31, protowire.VarintType)
+		b = protowire.AppendVarint(b, rlsNum)
+	}
+	for _, tag := range tags {
+		b = protowire.AppendTag(b, 32, protowire.BytesType)
+		b = protowire.AppendString(b, tag)
+	}
+	if sr != nil {
+		var sb []byte
+		if sr.TargetTable != "" {
+			sb = protowire.AppendTag(sb, 1, protowire.BytesType)
+			sb = protowire.AppendString(sb, sr.TargetTable)
+		}
+		if sr.TargetColumn != "" {
+			sb = protowire.AppendTag(sb, 2, protowire.BytesType)
+			sb = protowire.AppendString(sb, sr.TargetColumn)
+		}
+		if sr.Cardinality != "" {
+			sb = protowire.AppendTag(sb, 3, protowire.BytesType)
+			sb = protowire.AppendString(sb, sr.Cardinality)
+		}
+		if sr.Entity != "" {
+			sb = protowire.AppendTag(sb, 4, protowire.BytesType)
+			sb = protowire.AppendString(sb, sr.Entity)
+		}
+		b = protowire.AppendTag(b, 33, protowire.BytesType)
+		b = protowire.AppendBytes(b, sb)
+	}
+	fo := &descriptorpb.FieldOptions{}
+	fo.ProtoReflect().SetUnknown(buildWireExtension(legacyColumnMetaExtensionNumber, b))
+	return fo
+}
+
+func buildCatalogMetadataFDP(useWire bool) *descriptorpb.FileDescriptorProto {
+	var msgOpts *descriptorpb.MessageOptions
+	var tenantFO, encFO, patFO, hydratedFO, inlineFO, nestedFO *descriptorpb.FieldOptions
+	sr := &DorisSemanticRef{TargetTable: "patients", TargetColumn: "patient_id", Cardinality: "N:1", Entity: "patient"}
+	if useWire {
+		msgOpts = buildCatalogMetadataWire50201MsgOpts()
+		tenantFO = buildCatalogMetadataWire50200ColOpts("VARCHAR(64)", "STRING", true, 2, 1, nil, nil)
+		encFO = buildCatalogMetadataWire50200ColOpts("VARCHAR(64)", "STRING", true, 3, 0, nil, nil)
+		patFO = buildCatalogMetadataWire50200ColOpts("VARCHAR(64)", "STRING", false, 5, 0, []string{"phi:mrn"}, sr)
+		hydratedFO = buildCatalogMetadataWire50200ColOpts("", "", false, 4, 0, []string{"derived"}, nil)
+		var ib []byte
+		ib = protowire.AppendTag(ib, 6, protowire.VarintType)
+		ib = protowire.AppendVarint(ib, 1) // inline_nested = true
+		inlineFO = &descriptorpb.FieldOptions{}
+		inlineFO.ProtoReflect().SetUnknown(buildWireExtension(legacyColumnMetaExtensionNumber, ib))
+		nestedFO = buildCatalogMetadataWire50200ColOpts("VARCHAR(32)", "STRING", false, 1, 0, nil, nil)
+	} else {
+		msgOpts = &descriptorpb.MessageOptions{}
+		proto.SetExtension(msgOpts, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+			Table: &proto2typepb.TableOptions{
+				TableName:         "clinical_encounters",
+				DatabaseScope:     "GLOBAL_PLATFORM",
+				DatabaseName:      "analytics",
+				SyncTier:          "WHOLE_TABLE",
+				UniqueKeyColumns:  []string{"tenant_id", "encounter_id"},
+				Buckets:           6,
+				Domain:            "clinical",
+				Tags:              []string{"compliance:hipaa", "tier:silver"},
+				SemanticRelations: []string{"patient_id -> patients.patient_id [N:1] [entity=patient]"},
+			},
+		})
+		makeFO := func(col *proto2typepb.ColumnOptions) *descriptorpb.FieldOptions {
+			fo := &descriptorpb.FieldOptions{}
+			proto.SetExtension(fo, proto2typepb.E_Field, &proto2typepb.FieldOptions{Column: col})
+			return fo
+		}
+		tenantFO = makeFO(&proto2typepb.ColumnOptions{DorisType: "VARCHAR(64)", IcebergType: "STRING", IsUniqueKey: true, Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_INTERNAL, RlsDimension: proto2typepb.RlsDimension_RLS_DIMENSION_TENANT_ID})
+		encFO = makeFO(&proto2typepb.ColumnOptions{DorisType: "VARCHAR(64)", IcebergType: "STRING", IsUniqueKey: true, Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_CONFIDENTIAL})
+		patFO = makeFO(&proto2typepb.ColumnOptions{
+			DorisType:      "VARCHAR(64)",
+			IcebergType:    "STRING",
+			Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_PHI,
+			Tags:           []string{"phi:mrn"},
+			SemanticRef:    &proto2typepb.SemanticRef{TargetTable: "patients", TargetColumn: "patient_id", Cardinality: "N:1", Entity: "patient"},
+		})
+		hydratedFO = makeFO(&proto2typepb.ColumnOptions{Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_PII, Tags: []string{"derived"}})
+		inlineFO = makeFO(&proto2typepb.ColumnOptions{InlineNested: true})
+		nestedFO = makeFO(&proto2typepb.ColumnOptions{DorisType: "VARCHAR(32)", IcebergType: "STRING", Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_PUBLIC})
+	}
+
+	pgOnlyMO := &descriptorpb.MessageOptions{}
+	proto.SetExtension(pgOnlyMO, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+		Table: &proto2typepb.TableOptions{
+			Domain:            "billing",
+			Tags:              []string{"pg-only"},
+			SemanticRelations: []string{"account_id -> accounts.id [N:1]"},
+		},
+	})
+	pgOnlyFO := &descriptorpb.FieldOptions{}
+	proto.SetExtension(pgOnlyFO, proto2typepb.E_Field, &proto2typepb.FieldOptions{
+		Column: &proto2typepb.ColumnOptions{
+			Classification: proto2typepb.DataClassification_DATA_CLASSIFICATION_INTERNAL,
+			RlsDimension:   proto2typepb.RlsDimension_RLS_DIMENSION_TENANT_ID,
+			Tags:           []string{"pg-col"},
+			SemanticRef:    &proto2typepb.SemanticRef{TargetTable: "accounts", TargetColumn: "id"},
+		},
+	})
+
+	return &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("clinical_encounters.proto"),
+		Package: proto.String("test.catalog.v1"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("example.com/catalog/v1;catalogv1"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("EncounterSource"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("source_code"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("sourceCode"), Options: nestedFO},
+				},
+			},
+			{
+				Name:    proto.String("ClinicalEncounter"),
+				Options: msgOpts,
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("tenant_id"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("tenantId"), Options: tenantFO},
+					{Name: proto.String("encounter_id"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("encounterId"), Options: encFO},
+					{Name: proto.String("patient_id"), Number: proto.Int32(3), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("patientId"), Options: patFO},
+					{Name: proto.String("display_summary"), Number: proto.Int32(4), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("displaySummary"), Options: hydratedFO},
+					{Name: proto.String("source"), Number: proto.Int32(5), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".test.catalog.v1.EncounterSource"), JsonName: proto.String("source"), Options: inlineFO},
+				},
+			},
+			{
+				Name:    proto.String("PostgresOnlyRecord"),
+				Options: pgOnlyMO,
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("account_id"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), JsonName: proto.String("accountId"), Options: pgOnlyFO},
+				},
+			},
+		},
+		SourceCodeInfo: &descriptorpb.SourceCodeInfo{
+			Location: []*descriptorpb.SourceCodeInfo_Location{
+				{Path: []int32{4, 0, 2, 0}, Span: []int32{1, 0, 1}, LeadingComments: proto.String(" Originating \"EHR\" source code.\n")},
+				{Path: []int32{4, 1}, Span: []int32{2, 0, 1}, LeadingComments: proto.String(" Clinical encounter fact table.\n Includes */ guard.\n")},
+				{Path: []int32{4, 1, 2, 0}, Span: []int32{3, 0, 1}, LeadingComments: proto.String(" Owning tenant identifier.\n")},
+				{Path: []int32{4, 1, 2, 2}, Span: []int32{4, 0, 1}, LeadingComments: proto.String(" Canonical \"patient\" key — PHI.\n")},
+			},
+		},
+	}
+}
+
+func TestCatalogMetadataAndProtoComments_Native1307AndWire50200_50201(t *testing.T) {
+	nativeFDP := buildCatalogMetadataFDP(false)
+	wireFDP := buildCatalogMetadataFDP(true)
+
+	nativeGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{nativeFDP}}, []string{"clinical_encounters.proto"})
+	wireGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{wireFDP}}, []string{"clinical_encounters.proto"})
+
+	nativeTables, err := buildDorisTablesForFile(nativeGen.Files[0], &Options{Lang: "go", Backend: "doris"})
+	if err != nil {
+		t.Fatalf("native buildDorisTablesForFile: %v", err)
+	}
+	wireTables, err := buildDorisTablesForFile(wireGen.Files[0], &Options{Lang: "go", Backend: "doris"})
+	if err != nil {
+		t.Fatalf("wire buildDorisTablesForFile: %v", err)
+	}
+
+	// Isolation: PostgresOnlyRecord must NOT be treated as a Doris table.
+	if len(nativeTables) != 1 || len(wireTables) != 1 {
+		t.Fatalf("expected exactly 1 Doris table (excluding PostgresOnlyRecord), got native=%d wire=%d", len(nativeTables), len(wireTables))
+	}
+	nt := nativeTables[0].Descriptor
+	wt := wireTables[0].Descriptor
+
+	// Isolation: display_summary (only classification + tags, no doris_type/iceberg_type) must be skipped.
+	if len(nt.Columns) != 4 || len(wt.Columns) != 4 {
+		t.Fatalf("expected 4 physical columns (skipping hydrated display_summary), got native=%d wire=%d", len(nt.Columns), len(wt.Columns))
+	}
+
+	if nt.Comment != "Clinical encounter fact table. Includes * / guard." {
+		t.Errorf("unexpected table Comment: %q", nt.Comment)
+	}
+	if nt.Domain != "clinical" || wt.Domain != "clinical" {
+		t.Errorf("domain mismatch: native=%q wire=%q", nt.Domain, wt.Domain)
+	}
+	if strings.Join(nt.Tags, ",") != "compliance:hipaa,tier:silver" || strings.Join(wt.Tags, ",") != "compliance:hipaa,tier:silver" {
+		t.Errorf("table tags mismatch: native=%v wire=%v", nt.Tags, wt.Tags)
+	}
+	if strings.Join(nt.SemanticRelations, ",") != strings.Join(wt.SemanticRelations, ",") {
+		t.Errorf("semantic_relations mismatch: native=%v wire=%v", nt.SemanticRelations, wt.SemanticRelations)
+	}
+
+	// Check inline_nested leaf comment propagated.
+	if nt.Columns[3].ColumnName != "source_code" || nt.Columns[3].Comment != `Originating "EHR" source code.` {
+		t.Errorf("inline_nested leaf comment mismatch: %+v", nt.Columns[3])
+	}
+
+	// Check DDL and HCL parity between native 1307 and wire 50200/50201.
+	for _, pair := range []struct {
+		name string
+		n, w string
+	}{
+		{"doris_sql", nt.BuildDorisCreateTableSQL("", 0), wt.BuildDorisCreateTableSQL("", 0)},
+		{"starrocks_sql", nt.BuildStarRocksCreateTableSQL("", 0), wt.BuildStarRocksCreateTableSQL("", 0)},
+		{"iceberg_sql", nt.BuildIcebergCreateTableSQL(""), wt.BuildIcebergCreateTableSQL("")},
+		{"doris_hcl", nt.BuildDorisAtlasHCL("", 0), wt.BuildDorisAtlasHCL("", 0)},
+		{"starrocks_hcl", nt.BuildStarRocksAtlasHCL("", 0), wt.BuildStarRocksAtlasHCL("", 0)},
+		{"iceberg_hcl", nt.BuildIcebergAtlasHCL(""), wt.BuildIcebergAtlasHCL("")},
+	} {
+		if pair.n == "" || pair.n != pair.w {
+			t.Errorf("%s mismatch or empty:\n--- native ---\n%s\n--- wire ---\n%s", pair.name, pair.n, pair.w)
+		}
+		if strings.HasSuffix(pair.name, "_sql") && !strings.Contains(pair.n, `COMMENT "Clinical encounter fact table. Includes * / guard."`) {
+			t.Errorf("%s missing table COMMENT:\n%s", pair.name, pair.n)
+		}
+		if strings.HasSuffix(pair.name, "_hcl") {
+			if !strings.Contains(pair.n, `  comment = "Clinical encounter fact table. Includes * / guard."`) {
+				t.Errorf("%s missing table comment:\n%s", pair.name, pair.n)
+			}
+			for _, forbidden := range []string{"domain =", "classification =", "rls_dimension =", "semantic_ref =", "semantic_relations ="} {
+				if strings.Contains(pair.n, forbidden) {
+					t.Errorf("%s must not emit unsupported Atlas HCL attribute %q:\n%s", pair.name, forbidden, pair.n)
+				}
+			}
+		}
+	}
+
+	// Codegen + compile + execute generated *_doris.type.go descriptor.
+	if err := NewRunner().GenerateFile(nativeGen, nativeGen.Files[0], &Options{Lang: "go", Backend: "doris", DorisMode: "go"}); err != nil {
+		t.Fatalf("GenerateFile: %v", err)
+	}
+	var genSrc string
+	for _, gf := range nativeGen.Response().File {
+		if strings.HasSuffix(gf.GetName(), "_doris.type.go") {
+			genSrc = gf.GetContent()
+			break
+		}
+	}
+	if genSrc == "" {
+		t.Fatal("expected generated _doris.type.go")
+	}
+	tmpDir, err := os.MkdirTemp(".", "catalog_meta_test_*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.WriteFile(filepath.Join(tmpDir, "clinical_encounters_doris.type.go"), []byte(genSrc), 0o644); err != nil {
+		t.Fatalf("write generated go: %v", err)
+	}
+	rtTest := `package catalogv1
+
+import (
+	"reflect"
+	"testing"
+)
+
+type EncounterSource struct {
+	SourceCode string
+}
+
+func (s *EncounterSource) GetSourceCode() string {
+	if s == nil {
+		return ""
+	}
+	return s.SourceCode
+}
+
+type ClinicalEncounter struct {
+	TenantId    string
+	EncounterId string
+	PatientId   string
+	Source      *EncounterSource
+}
+
+func (m *ClinicalEncounter) GetTenantId() string {
+	if m == nil {
+		return ""
+	}
+	return m.TenantId
+}
+
+func (m *ClinicalEncounter) GetEncounterId() string {
+	if m == nil {
+		return ""
+	}
+	return m.EncounterId
+}
+
+func (m *ClinicalEncounter) GetPatientId() string {
+	if m == nil {
+		return ""
+	}
+	return m.PatientId
+}
+
+func (m *ClinicalEncounter) GetSource() *EncounterSource {
+	if m == nil {
+		return nil
+	}
+	return m.Source
+}
+
+func TestGeneratedCatalogDescriptor(t *testing.T) {
+	d := ClinicalEncounterDorisTable()
+	if d.Comment != "Clinical encounter fact table. Includes * / guard." {
+		t.Fatalf("Comment = %q", d.Comment)
+	}
+	if d.Domain != "clinical" {
+		t.Fatalf("Domain = %q", d.Domain)
+	}
+	if !reflect.DeepEqual(d.Tags, []string{"compliance:hipaa", "tier:silver"}) {
+		t.Fatalf("Tags = %v", d.Tags)
+	}
+	if !reflect.DeepEqual(d.SemanticRelations, []string{"patient_id -> patients.patient_id [N:1] [entity=patient]"}) {
+		t.Fatalf("SemanticRelations = %v", d.SemanticRelations)
+	}
+	if d.Columns[0].RlsDimension != "TENANT_ID" || d.Columns[0].Classification != "INTERNAL" || d.Columns[0].SemanticRef != nil {
+		t.Fatalf("unexpected col[0]: %+v", d.Columns[0])
+	}
+	if d.Columns[1].Comment != "" || d.Columns[1].RlsDimension != "" || len(d.Columns[1].Tags) != 0 {
+		t.Fatalf("expected zero optional metadata on col[1], got %+v", d.Columns[1])
+	}
+	pat := d.Columns[2]
+	if pat.Classification != "PHI" || !reflect.DeepEqual(pat.Tags, []string{"phi:mrn"}) || pat.SemanticRef == nil ||
+		pat.SemanticRef.TargetTable != "patients" || pat.SemanticRef.TargetColumn != "patient_id" ||
+		pat.SemanticRef.Cardinality != "N:1" || pat.SemanticRef.Entity != "patient" {
+		t.Fatalf("unexpected patient_id metadata: %+v", pat)
+	}
+	if d.Columns[3].ColumnName != "source_code" || d.Columns[3].Comment != "Originating \"EHR\" source code." {
+		t.Fatalf("unexpected inline_nested col[3]: %+v", d.Columns[3])
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "catalog_test.go"), []byte(rtTest), 0o644); err != nil {
+		t.Fatalf("write catalog_test.go: %v", err)
+	}
+	cmd := exec.Command("go", "test", "-v", "./"+filepath.Base(tmpDir))
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated catalog descriptor test failed: %v\n%s", err, strings.TrimSpace(string(out)))
+	}
+
+	// Validation rejections: Classification, RlsDimension, SemanticRef.TargetTable, and control chars.
+	invalidDescs := []struct {
+		name string
+		mod  func(*DorisTableDescriptor)
+	}{
+		{"invalid_classification", func(d *DorisTableDescriptor) { d.Columns[2].Classification = "SECRET" }},
+		{"invalid_rls_dimension", func(d *DorisTableDescriptor) { d.Columns[0].RlsDimension = "ORG_ID" }},
+		{"invalid_semantic_ref_table", func(d *DorisTableDescriptor) {
+			d.Columns[2].SemanticRef = &DorisSemanticRef{TargetTable: "patients; DROP TABLE x"}
+		}},
+		{"nul_in_comment", func(d *DorisTableDescriptor) { d.Comment = "bad\x00comment" }},
+		{"nul_in_domain", func(d *DorisTableDescriptor) { d.Domain = "bad\x00domain" }},
+	}
+	for _, tc := range invalidDescs {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := nt
+			cp.Columns = append([]DorisColumnDescriptor(nil), nt.Columns...)
+			tc.mod(&cp)
+			if validateDescriptorIdentifiers(cp) {
+				t.Errorf("%s: expected validateDescriptorIdentifiers=false", tc.name)
+			}
+			if got := cp.BuildDorisCreateTableSQL("", 0); got != "" {
+				t.Errorf("%s: expected empty Doris SQL, got %q", tc.name, got)
+			}
+			if got := cp.BuildStarRocksCreateTableSQL("", 0); got != "" {
+				t.Errorf("%s: expected empty StarRocks SQL, got %q", tc.name, got)
+			}
+			if got := cp.BuildIcebergCreateTableSQL(""); got != "" {
+				t.Errorf("%s: expected empty Iceberg SQL, got %q", tc.name, got)
+			}
+			if got := cp.BuildDorisAtlasHCL("", 0); got != "" {
+				t.Errorf("%s: expected empty Doris HCL, got %q", tc.name, got)
+			}
+		})
+	}
+
+	// Regression: repeated wire tag-33 (semantic_ref) occurrences must merge with last-value-wins scalar semantics.
+	var sr1, sr2, colBuf []byte
+	sr1 = protowire.AppendTag(sr1, 1, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "patients")
+	sr1 = protowire.AppendTag(sr1, 3, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "1:1")
+	sr1 = protowire.AppendTag(sr1, 4, protowire.BytesType)
+	sr1 = protowire.AppendString(sr1, "patient")
+
+	sr2 = protowire.AppendTag(sr2, 2, protowire.BytesType)
+	sr2 = protowire.AppendString(sr2, "patient_id")
+	sr2 = protowire.AppendTag(sr2, 3, protowire.BytesType)
+	sr2 = protowire.AppendString(sr2, "N:1")
+
+	colBuf = protowire.AppendTag(colBuf, 1, protowire.BytesType)
+	colBuf = protowire.AppendString(colBuf, "VARCHAR(64)")
+	colBuf = protowire.AppendTag(colBuf, 33, protowire.BytesType)
+	colBuf = protowire.AppendBytes(colBuf, sr1)
+	colBuf = protowire.AppendTag(colBuf, 33, protowire.BytesType)
+	colBuf = protowire.AppendBytes(colBuf, sr2)
+
+	mergedFO := &descriptorpb.FieldOptions{}
+	mergedFO.ProtoReflect().SetUnknown(buildWireExtension(legacyColumnMetaExtensionNumber, colBuf))
+	mergedFDP := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("merged_semantic_ref.proto"),
+		Package: proto.String("test.catalog.v1"),
+		Options: &descriptorpb.FileOptions{
+			GoPackage: proto.String("example.com/catalog/v1;catalogv1"),
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("MergedRefMsg"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("patient_id"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						JsonName: proto.String("patientId"),
+						Options:  mergedFO,
+					},
+				},
+			},
+		},
+	}
+	mergedGen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{mergedFDP}}, []string{"merged_semantic_ref.proto"})
+	meta := extractDorisColumnMeta(mergedGen.Files[0].Messages[0].Fields[0])
+	if meta == nil || meta.SemanticRef == nil {
+		t.Fatalf("expected non-nil merged SemanticRef, got %+v", meta)
+	}
+	wantSR := DorisSemanticRef{
+		TargetTable:  "patients",
+		TargetColumn: "patient_id",
+		Cardinality:  "N:1",
+		Entity:       "patient",
+	}
+	if *meta.SemanticRef != wantSR {
+		t.Errorf("merged SemanticRef = %+v, want %+v", *meta.SemanticRef, wantSR)
 	}
 }
