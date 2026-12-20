@@ -4187,8 +4187,9 @@ func (t DorisTableDescriptor) BuildIcebergAlterTableSQL(after DorisTableDescript
 }
 
 // BuildDorisAlterTableSQL validates evolving before into after and returns the ordered
-// Apache Doris 4.x ALTER TABLE statements (MODIFY COLUMN for widened columns, then
-// ADD COLUMN for new columns). Returns (nil, nil) when no changes are required or when
+// Apache Doris 4.x ALTER TABLE statements (MODIFY COLUMN for widened/changed columns,
+// ADD COLUMN for new columns, dynamic-partition SET updates, and MODIFY COMMENT for
+// table comment changes). Returns (nil, nil) when no changes are required or when
 // the table is Iceberg-only in both before and after.
 func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug string) ([]string, error) {
 	if !validateDorisDescriptor(before) || !validateDorisDescriptor(after) {
@@ -4254,12 +4255,17 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
 	}
+	// 4. Table-level comment update (MODIFY COMMENT).
+	if before.Comment != after.Comment {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COMMENT %s;", fullTableName, quoteDorisSQLComment(after.Comment)))
+	}
 	return stmts, nil
 }
 
 // BuildStarRocksAlterTableSQL validates evolving before into after and returns the ordered
-// StarRocks 4.x ALTER TABLE statements (MODIFY COLUMN for widened columns, then
-// ADD COLUMN for new columns). Returns (nil, nil) when no changes are required or when
+// StarRocks 4.x ALTER TABLE statements (MODIFY COLUMN for widened/changed columns,
+// ADD COLUMN for new columns, dynamic-partition SET updates, and COMMENT = for
+// table comment changes). Returns (nil, nil) when no changes are required or when
 // the table is Iceberg-only in both before and after.
 func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug string) ([]string, error) {
 	if !validateDorisDescriptor(before) || !validateDorisDescriptor(after) {
@@ -4328,6 +4334,9 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 	}
 	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
+	}
+	if before.Comment != after.Comment {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s COMMENT = %s;", fullTableName, quoteDorisSQLComment(after.Comment)))
 	}
 	return stmts, nil
 }
@@ -4426,8 +4435,9 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered
-// Apache Iceberg ALTER TABLE statements (MODIFY COLUMN for widened columns, then
-// ADD COLUMN for new columns). Returns (nil, nil) when no changes are required or when
+// Apache Iceberg ALTER TABLE statements (MODIFY COLUMN for widened/changed columns,
+// ADD COLUMN for new columns, and SET ("comment" = ...) for table comment changes).
+// Returns (nil, nil) when no changes are required or when
 // SyncTier == "INTERNAL_ONLY" in both before and after.
 func BuildIcebergAlterTableSQL(before, after DorisTableDescriptor, tenantSlug string) ([]string, error) {
 	if !validateDorisDescriptor(before) || !validateDorisDescriptor(after) {
@@ -4502,6 +4512,9 @@ func BuildIcebergAlterTableSQL(before, after DorisTableDescriptor, tenantSlug st
 			return nil, fmt.Errorf("cannot add NOT NULL scalar column %q to existing Iceberg table %q: Iceberg ALTER TABLE ADD COLUMN does not support initial DEFAULT values", ac.ColumnName, after.TableName)
 		}
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", fullTableName, formatDorisAlterColumnClause(ac, afterIce, false)))
+	}
+	if before.Comment != after.Comment {
+		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE %s SET ("comment" = %s);`, fullTableName, quoteDorisSQLComment(after.Comment)))
 	}
 	return stmts, nil
 }

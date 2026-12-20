@@ -571,6 +571,115 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 		}
 	}
 
+	// Table-level comment add / update / clear parity across AlterTableSQL and SchemaMigrationSQL.
+	tblCommentCases := []struct {
+		name          string
+		beforeComment string
+		afterComment  string
+		wantDoris     string
+		wantSR        string
+		wantIce       string
+	}{
+		{
+			name:          "add",
+			beforeComment: "",
+			afterComment:  "Table \"desc\"",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"Table \\\"desc\\\"\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"Table \\\"desc\\\"\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"Table \\\"desc\\\"\");",
+		},
+		{
+			name:          "update",
+			beforeComment: "Old",
+			afterComment:  "New",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"New\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"New\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"New\");",
+		},
+		{
+			name:          "clear",
+			beforeComment: "Old",
+			afterComment:  "",
+			wantDoris:     "ALTER TABLE internal.tenant_acme.patient_notes MODIFY COMMENT \"\";",
+			wantSR:        "ALTER TABLE internal.tenant_acme.patient_notes COMMENT = \"\";",
+			wantIce:       "ALTER TABLE iceberg.tenant_acme.patient_notes SET (\"comment\" = \"\");",
+		},
+	}
+	for _, tc := range tblCommentCases {
+		b := baseAlter
+		a := baseAlter
+		b.Comment = tc.beforeComment
+		a.Comment = tc.afterComment
+		rb := toRuntimeDesc(b)
+		ra := toRuntimeDesc(a)
+
+		for _, eng := range []struct {
+			name     string
+			want     string
+			plugAlt  func(genpkg.DorisTableDescriptor, genpkg.DorisTableDescriptor, string) ([]string, error)
+			rtAlt    func(DorisTableDescriptor, DorisTableDescriptor, string) ([]string, error)
+			plugMigr func([]genpkg.DorisTableDescriptor, []genpkg.DorisTableDescriptor, string) ([]string, error)
+			rtMigr   func([]DorisTableDescriptor, []DorisTableDescriptor, string) ([]string, error)
+		}{
+			{
+				name:    "doris",
+				want:    tc.wantDoris,
+				plugAlt: genpkg.BuildDorisAlterTableSQL,
+				rtAlt:   BuildDorisAlterTableSQL,
+				plugMigr: func(before, after []genpkg.DorisTableDescriptor, slug string) ([]string, error) {
+					return genpkg.BuildDorisSchemaMigrationSQL(before, after, slug, 4)
+				},
+				rtMigr: func(before, after []DorisTableDescriptor, slug string) ([]string, error) {
+					return BuildDorisSchemaMigrationSQL(before, after, slug, 4)
+				},
+			},
+			{
+				name:    "starrocks",
+				want:    tc.wantSR,
+				plugAlt: genpkg.BuildStarRocksAlterTableSQL,
+				rtAlt:   BuildStarRocksAlterTableSQL,
+				plugMigr: func(before, after []genpkg.DorisTableDescriptor, slug string) ([]string, error) {
+					return genpkg.BuildStarRocksSchemaMigrationSQL(before, after, slug, 4)
+				},
+				rtMigr: func(before, after []DorisTableDescriptor, slug string) ([]string, error) {
+					return BuildStarRocksSchemaMigrationSQL(before, after, slug, 4)
+				},
+			},
+			{
+				name:     "iceberg",
+				want:     tc.wantIce,
+				plugAlt:  genpkg.BuildIcebergAlterTableSQL,
+				rtAlt:    BuildIcebergAlterTableSQL,
+				plugMigr: genpkg.BuildIcebergSchemaMigrationSQL,
+				rtMigr:   BuildIcebergSchemaMigrationSQL,
+			},
+		} {
+			pAlt, pAltErr := eng.plugAlt(b, a, "acme")
+			rAlt, rAltErr := eng.rtAlt(rb, ra, "acme")
+			if pAltErr != nil || rAltErr != nil {
+				t.Fatalf("%s/%s AlterTableSQL unexpected error: plugin=%v runtime=%v", eng.name, tc.name, pAltErr, rAltErr)
+			}
+			if !reflect.DeepEqual(pAlt, rAlt) {
+				t.Errorf("%s/%s AlterTableSQL parity mismatch:\nplugin=%v\nruntime=%v", eng.name, tc.name, pAlt, rAlt)
+			}
+			if wantSlice := []string{eng.want}; !reflect.DeepEqual(pAlt, wantSlice) {
+				t.Errorf("%s/%s AlterTableSQL = %v, want %v", eng.name, tc.name, pAlt, wantSlice)
+			}
+
+			pMigr, pMigrErr := eng.plugMigr([]genpkg.DorisTableDescriptor{b}, []genpkg.DorisTableDescriptor{a}, "acme")
+			rMigr, rMigrErr := eng.rtMigr([]DorisTableDescriptor{rb}, []DorisTableDescriptor{ra}, "acme")
+			if pMigrErr != nil || rMigrErr != nil {
+				t.Fatalf("%s/%s SchemaMigrationSQL unexpected error: plugin=%v runtime=%v", eng.name, tc.name, pMigrErr, rMigrErr)
+			}
+			if !reflect.DeepEqual(pMigr, rMigr) {
+				t.Errorf("%s/%s SchemaMigrationSQL parity mismatch:\nplugin=%v\nruntime=%v", eng.name, tc.name, pMigr, rMigr)
+			}
+			if wantSlice := []string{eng.want}; !reflect.DeepEqual(pMigr, wantSlice) {
+				t.Errorf("%s/%s SchemaMigrationSQL = %v, want %v", eng.name, tc.name, pMigr, wantSlice)
+			}
+		}
+	}
+
 	evolutionCases := []struct {
 		before string
 		after  string
