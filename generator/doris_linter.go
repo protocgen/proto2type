@@ -135,6 +135,38 @@ func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutio
 				Message:   fmt.Sprintf("colocate_with group cannot be mutated on existing table (before=%q, after=%q)", beforeColocate, afterColocate),
 			})
 		}
+		beforeAutoUnit := strings.ToUpper(strings.TrimSpace(before.AutoPartitionTimeUnit))
+		afterAutoUnit := strings.ToUpper(strings.TrimSpace(after.AutoPartitionTimeUnit))
+		if beforeAutoUnit != afterAutoUnit {
+			violations = append(violations, DorisEvolutionViolation{
+				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+				TableName: tableName,
+				Message:   fmt.Sprintf("auto_partition_time_unit cannot be mutated on existing table (before=%q, after=%q)", beforeAutoUnit, afterAutoUnit),
+			})
+		}
+		beforeCP := strings.ToLower(strings.TrimSpace(before.CompactionPolicy))
+		afterCP := strings.ToLower(strings.TrimSpace(after.CompactionPolicy))
+		if beforeCP != afterCP {
+			violations = append(violations, DorisEvolutionViolation{
+				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+				TableName: tableName,
+				Message:   fmt.Sprintf("compaction_policy cannot be mutated on existing table (before=%q, after=%q)", beforeCP, afterCP),
+			})
+		}
+		if afterCP == "time_series" && len(afterUKs) > 0 {
+			violations = append(violations, DorisEvolutionViolation{
+				Rule:      DORIS001_IMMUTABLE_KEY,
+				TableName: tableName,
+				Message:   "compaction_policy \"time_series\" is only supported on DUPLICATE KEY tables and cannot be used with UNIQUE KEY",
+			})
+		}
+		if before.LightSchemaChange != nil && *before.LightSchemaChange && after.LightSchemaChange != nil && !*after.LightSchemaChange {
+			violations = append(violations, DorisEvolutionViolation{
+				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+				TableName: tableName,
+				Message:   "light_schema_change cannot be disabled on an existing table",
+			})
+		}
 	}
 
 	beforeColByName := make(map[string]DorisColumnDescriptor, len(before.Columns))
@@ -980,6 +1012,10 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
 	}
+	// 3b. Online Doris table property updates (group_commit_interval_ms, light_schema_change false -> true).
+	if propStmt := buildDorisMutablePropertiesAlterSQL(before, after, fullTableName); propStmt != "" {
+		stmts = append(stmts, propStmt)
+	}
 	// 4. Table-level comment update (MODIFY COMMENT).
 	if before.Comment != after.Comment {
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s MODIFY COMMENT %s;", fullTableName, quoteDorisSQLComment(after.Comment)))
@@ -1159,6 +1195,32 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		}
 	}
 	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", ")), nil
+}
+
+func effectiveDorisGroupCommitIntervalMs(t DorisTableDescriptor) int32 {
+	if t.GroupCommitIntervalMs > 0 {
+		return t.GroupCommitIntervalMs
+	}
+	if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
+		return 200
+	}
+	return 0
+}
+
+func buildDorisMutablePropertiesAlterSQL(before, after DorisTableDescriptor, fullTableName string) string {
+	var props []string
+	beforeGC := effectiveDorisGroupCommitIntervalMs(before)
+	afterGC := effectiveDorisGroupCommitIntervalMs(after)
+	if beforeGC != afterGC && afterGC > 0 {
+		props = append(props, fmt.Sprintf(`"group_commit_interval_ms" = "%d"`, afterGC))
+	}
+	if before.LightSchemaChange != nil && !*before.LightSchemaChange && after.LightSchemaChange != nil && *after.LightSchemaChange {
+		props = append(props, `"light_schema_change" = "true"`)
+	}
+	if len(props) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", "))
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered

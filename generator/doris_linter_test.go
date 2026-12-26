@@ -996,3 +996,97 @@ func TestBuildDorisAlterTableSQL_DynamicPartitionChanges(t *testing.T) {
 		t.Fatalf("Doris reserved DB ALTER mismatch: got (%v, %v), want %v", stmts, err, wantOrder)
 	}
 }
+
+func TestDorisLinter_AutoPartitionAndTableProps(t *testing.T) {
+	lscTrue := true
+	lscFalse := false
+	base := DorisTableDescriptor{
+		TableName:             "model_eval_telemetry",
+		DatabaseScope:         "GLOBAL_TELEMETRY",
+		SyncTier:              "WHOLE_TABLE",
+		DuplicateKeyColumns:   []string{"evaluated_at", "eval_id"},
+		PartitionByColumns:    []string{"evaluated_at"},
+		AutoPartitionTimeUnit: "DAY",
+		DistributionColumns:   []string{"eval_id"},
+		GroupCommitIntervalMs: 500,
+		CompactionPolicy:      "time_series",
+		LightSchemaChange:     &lscTrue,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "evaluated_at", DorisType: "DATETIMEV2(6)", Nullable: false, IsPartitionKey: true},
+			{ColumnName: "eval_id", DorisType: "VARCHAR(64)", Nullable: false},
+		},
+	}
+
+	// Mutating AutoPartitionTimeUnit triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	mutAuto := base
+	mutAuto.AutoPartitionTimeUnit = "MONTH"
+	vs := LintDorisTableEvolution(base, mutAuto)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for AutoPartitionTimeUnit change, got %v", vs)
+	}
+	if _, err := base.BuildDorisAlterTableSQL(mutAuto, ""); err == nil {
+		t.Errorf("expected BuildDorisAlterTableSQL error on AutoPartitionTimeUnit change")
+	}
+
+	// Mutating CompactionPolicy triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	mutCP := base
+	mutCP.CompactionPolicy = "size_based"
+	vs = LintDorisTableEvolution(base, mutCP)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for CompactionPolicy change, got %v", vs)
+	}
+
+	// time_series on UNIQUE KEY triggers DORIS001_IMMUTABLE_KEY.
+	ukAfter := base
+	ukAfter.DuplicateKeyColumns = nil
+	ukAfter.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+	vs = LintDorisTableEvolution(base, ukAfter)
+	foundKey := false
+	for _, v := range vs {
+		if v.Rule == DORIS001_IMMUTABLE_KEY && strings.Contains(v.Message, "time_series") {
+			foundKey = true
+		}
+	}
+	if !foundKey {
+		t.Fatalf("expected DORIS001_IMMUTABLE_KEY mentioning time_series, got %v", vs)
+	}
+
+	// Disabling LightSchemaChange (true -> false) triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	lscDown := base
+	lscDown.LightSchemaChange = &lscFalse
+	vs = LintDorisTableEvolution(base, lscDown)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for disabling light_schema_change, got %v", vs)
+	}
+
+	// Enabling LightSchemaChange (false -> true) and updating GroupCommitIntervalMs emit online ALTER SET.
+	beforeMutable := base
+	beforeMutable.LightSchemaChange = &lscFalse
+	afterMutable := base
+	afterMutable.GroupCommitIntervalMs = 2000
+	afterMutable.LightSchemaChange = &lscTrue
+	stmts, err := beforeMutable.BuildDorisAlterTableSQL(afterMutable, "")
+	if err != nil {
+		t.Fatalf("unexpected error for online property ALTER: %v", err)
+	}
+	want := []string{`ALTER TABLE internal.telemetry.model_eval_telemetry SET ("group_commit_interval_ms" = "2000", "light_schema_change" = "true");`}
+	if !reflect.DeepEqual(stmts, want) {
+		t.Fatalf("ALTER SET mismatch:\ngot:  %v\nwant: %v", stmts, want)
+	}
+
+	// TENANT scope default (0 == effective 200) emits no ALTER statement.
+	tenantDefault := DorisTableDescriptor{
+		TableName:        "events",
+		DatabaseScope:    "TENANT",
+		SyncTier:         "WHOLE_TABLE",
+		UniqueKeyColumns: []string{"id"},
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+		},
+	}
+	tenantExplicit200 := tenantDefault
+	tenantExplicit200.GroupCommitIntervalMs = 200
+	if stmts, err := tenantDefault.BuildDorisAlterTableSQL(tenantExplicit200, "acme"); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected no ALTER when TENANT default 0 matches explicit 200, got (%v, %v)", stmts, err)
+	}
+}

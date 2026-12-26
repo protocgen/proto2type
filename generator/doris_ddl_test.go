@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2256,5 +2257,381 @@ func TestGeneratedCatalogDescriptor(t *testing.T) {
 	}
 	if *meta.SemanticRef != wantSR {
 		t.Errorf("merged SemanticRef = %+v, want %+v", *meta.SemanticRef, wantSR)
+	}
+}
+
+func TestDorisAutoPartitionAndTableProps_Native1307AndWire50201(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	i32Ptr := func(i int32) *int32 { return &i }
+	bPtr := func(b bool) *bool { return &b }
+	lblOpt := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL
+	strType := descriptorpb.FieldDescriptorProto_TYPE_STRING
+	i64Type := descriptorpb.FieldDescriptorProto_TYPE_INT64
+	dblType := descriptorpb.FieldDescriptorProto_TYPE_DOUBLE
+	boolType := descriptorpb.FieldDescriptorProto_TYPE_BOOL
+
+	colOpt := func(dorisType string, isPart bool, def string) *descriptorpb.FieldOptions {
+		fo := &descriptorpb.FieldOptions{}
+		c := &proto2typepb.ColumnOptions{
+			DorisType:      dorisType,
+			IsPartitionKey: isPart,
+		}
+		if def != "" {
+			c.DefaultValue = strPtr(def)
+		}
+		proto.SetExtension(fo, proto2typepb.E_Field, &proto2typepb.FieldOptions{Column: c})
+		return fo
+	}
+
+	buildModelEvalFields := func() []*descriptorpb.FieldDescriptorProto {
+		return []*descriptorpb.FieldDescriptorProto{
+			{Name: strPtr("evaluated_at"), Number: i32Ptr(1), Label: &lblOpt, Type: &strType, Options: colOpt("DATETIMEV2(6)", true, "")},
+			{Name: strPtr("eval_id"), Number: i32Ptr(2), Label: &lblOpt, Type: &strType, Options: colOpt("VARCHAR(64)", false, "")},
+			{Name: strPtr("tenant_id"), Number: i32Ptr(3), Label: &lblOpt, Type: &strType, Options: colOpt("VARCHAR(64)", false, "")},
+			{Name: strPtr("report_id_hash"), Number: i32Ptr(4), Label: &lblOpt, Type: &strType, Options: colOpt("VARCHAR(64)", false, "")},
+			{Name: strPtr("model_id"), Number: i32Ptr(5), Label: &lblOpt, Type: &strType, Options: colOpt("VARCHAR(64)", false, "")},
+			{Name: strPtr("confidence_score"), Number: i32Ptr(6), Label: &lblOpt, Type: &dblType, Proto3Optional: bPtr(true), Options: colOpt("DOUBLE", false, "")},
+			{Name: strPtr("is_shadow"), Number: i32Ptr(7), Label: &lblOpt, Type: &boolType, Options: colOpt("BOOLEAN", false, "false")},
+			{Name: strPtr("llm_latency_ms"), Number: i32Ptr(8), Label: &lblOpt, Type: &i64Type, Options: colOpt("BIGINT", false, "0")},
+		}
+	}
+
+	// 1. Native extension 1307 (proto2type.TableOptions).
+	nativeMO := &descriptorpb.MessageOptions{}
+	proto.SetExtension(nativeMO, proto2typepb.E_Message, &proto2typepb.MessageOptions{
+		Table: &proto2typepb.TableOptions{
+			TableName:             "model_eval_telemetry",
+			DatabaseScope:         "GLOBAL_TELEMETRY",
+			SyncTier:              "WHOLE_TABLE",
+			DuplicateKeyColumns:   []string{"evaluated_at", "eval_id", "tenant_id", "report_id_hash"},
+			PartitionByColumns:    []string{"evaluated_at"},
+			InvertedIndexColumns:  []string{"tenant_id", "report_id_hash", "model_id"},
+			DistributedByColumns:  []string{" tenant_id ", "report_id_hash", "tenant_id"},
+			AutoPartitionTimeUnit: "day",
+			GroupCommitIntervalMs: 1000,
+			CompactionPolicy:      "TIME_SERIES",
+			LightSchemaChange:     bPtr(true),
+			StorageVaultName:      "azra_lakehouse_vault",
+			FileCacheTtlSeconds:   604800,
+			Buckets:               3,
+			Tags:                  []string{"tier:telemetry"},
+			SemanticRelations:     []string{"model_id -> models.model_id [N:1]"},
+			IsSingleton:           false,
+		},
+	})
+
+	// 2. Legacy wire extension 50201 (azra.common.v1.TableMeta).
+	var legacyBytes []byte
+	legacyBytes = protowire.AppendTag(legacyBytes, 1, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "model_eval_telemetry")
+	legacyBytes = protowire.AppendTag(legacyBytes, 2, protowire.VarintType)
+	legacyBytes = protowire.AppendVarint(legacyBytes, 4) // GLOBAL_TELEMETRY
+	legacyBytes = protowire.AppendTag(legacyBytes, 3, protowire.VarintType)
+	legacyBytes = protowire.AppendVarint(legacyBytes, 1) // WHOLE_TABLE
+	for _, k := range []string{"evaluated_at", "eval_id", "tenant_id", "report_id_hash"} {
+		legacyBytes = protowire.AppendTag(legacyBytes, 12, protowire.BytesType)
+		legacyBytes = protowire.AppendString(legacyBytes, k)
+	}
+	legacyBytes = protowire.AppendTag(legacyBytes, 5, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "evaluated_at")
+	legacyBytes = protowire.AppendTag(legacyBytes, 17, protowire.VarintType)
+	legacyBytes = protowire.AppendVarint(legacyBytes, 3) // buckets = 3
+	// Tag 22 bytes = compaction_policy (must NOT collide with ext 1307 tag 22 varint is_singleton).
+	legacyBytes = protowire.AppendTag(legacyBytes, 22, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "time_series")
+	// Tag 33 bytes repeated = distributed_by_columns (must NOT collide with ext 1307 tag 33 tags).
+	legacyBytes = protowire.AppendTag(legacyBytes, 33, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "tenant_id")
+	legacyBytes = protowire.AppendTag(legacyBytes, 33, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "report_id_hash")
+	// Tag 34 bytes = auto_partition_time_unit (must NOT collide with ext 1307 tag 34 semantic_relations).
+	legacyBytes = protowire.AppendTag(legacyBytes, 34, protowire.BytesType)
+	legacyBytes = protowire.AppendString(legacyBytes, "DAY")
+	// Tag 35 varint = group_commit_interval_ms
+	legacyBytes = protowire.AppendTag(legacyBytes, 35, protowire.VarintType)
+	legacyBytes = protowire.AppendVarint(legacyBytes, 1000)
+	// Tag 36 varint = light_schema_change (explicit false test on separate message below; true here)
+	legacyBytes = protowire.AppendTag(legacyBytes, 36, protowire.VarintType)
+	legacyBytes = protowire.AppendVarint(legacyBytes, 1)
+
+	var legacyOptRaw []byte
+	legacyOptRaw = protowire.AppendTag(legacyOptRaw, 50201, protowire.BytesType)
+	legacyOptRaw = protowire.AppendBytes(legacyOptRaw, legacyBytes)
+	legacyMO := &descriptorpb.MessageOptions{}
+	if err := proto.Unmarshal(legacyOptRaw, legacyMO); err != nil {
+		t.Fatalf("unmarshal legacyMO: %v", err)
+	}
+
+	fdp := &descriptorpb.FileDescriptorProto{
+		Syntax:  strPtr("proto3"),
+		Name:    strPtr("model_eval_telemetry.proto"),
+		Package: strPtr("telemetry.v1"),
+		Options: &descriptorpb.FileOptions{GoPackage: strPtr("example.com/telemetry/v1;telemetryv1")},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{Name: strPtr("ModelEvalTelemetryNative"), Field: buildModelEvalFields(), Options: nativeMO},
+			{Name: strPtr("ModelEvalTelemetryLegacy"), Field: buildModelEvalFields(), Options: legacyMO},
+		},
+	}
+	gen := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fdp}}, []string{"model_eval_telemetry.proto"})
+	file := gen.Files[0]
+
+	nativeMeta := extractDorisTableMeta(file.Messages[0])
+	legacyMeta := extractDorisTableMeta(file.Messages[1])
+	if nativeMeta == nil || legacyMeta == nil {
+		t.Fatalf("expected non-nil table metas: native=%v legacy=%v", nativeMeta, legacyMeta)
+	}
+
+	// Verify ext 1307 non-collision with legacy tags 22, 33, 34.
+	if nativeMeta.IsSingleton || len(nativeMeta.Tags) != 1 || nativeMeta.Tags[0] != "tier:telemetry" ||
+		len(nativeMeta.SemanticRelations) != 1 || nativeMeta.SemanticRelations[0] != "model_id -> models.model_id [N:1]" {
+		t.Fatalf("ext 1307 tags 22/33/34 collided: %+v", nativeMeta)
+	}
+	// Verify legacy 50201 non-collision with ext 1307 tags 22, 33, 34.
+	if legacyMeta.IsSingleton || len(legacyMeta.Tags) != 0 || len(legacyMeta.SemanticRelations) != 0 {
+		t.Fatalf("legacy 50201 tags 22/33/34 leaked into ext 1307 fields: %+v", legacyMeta)
+	}
+	for label, m := range map[string]*DorisTableMetaIR{"native": nativeMeta, "legacy": legacyMeta} {
+		if strings.Join(m.DistributedByColumns, ",") != "tenant_id,report_id_hash" {
+			t.Errorf("%s DistributedByColumns = %v", label, m.DistributedByColumns)
+		}
+		if !strings.EqualFold(m.AutoPartitionTimeUnit, "DAY") {
+			t.Errorf("%s AutoPartitionTimeUnit = %q", label, m.AutoPartitionTimeUnit)
+		}
+		if m.GroupCommitIntervalMs != 1000 {
+			t.Errorf("%s GroupCommitIntervalMs = %d", label, m.GroupCommitIntervalMs)
+		}
+		if !strings.EqualFold(m.CompactionPolicy, "time_series") {
+			t.Errorf("%s CompactionPolicy = %q", label, m.CompactionPolicy)
+		}
+		if m.LightSchemaChange == nil || !*m.LightSchemaChange {
+			t.Errorf("%s LightSchemaChange = %v", label, m.LightSchemaChange)
+		}
+	}
+
+	// Verify isEmpty() and hasDorisSpecificFields() for each new field individually.
+	for _, tc := range []struct {
+		name string
+		m    DorisTableMetaIR
+	}{
+		{"dist_cols", DorisTableMetaIR{DistributedByColumns: []string{"a"}}},
+		{"auto_part", DorisTableMetaIR{AutoPartitionTimeUnit: "DAY"}},
+		{"group_commit", DorisTableMetaIR{GroupCommitIntervalMs: 500}},
+		{"compaction", DorisTableMetaIR{CompactionPolicy: "size_based"}},
+		{"lsc", DorisTableMetaIR{LightSchemaChange: bPtr(false)}},
+	} {
+		if tc.m.isEmpty() {
+			t.Errorf("%s: isEmpty() should be false", tc.name)
+		}
+		if !tc.m.hasDorisSpecificFields() {
+			t.Errorf("%s: hasDorisSpecificFields() should be true", tc.name)
+		}
+	}
+
+	// Verify mergeTableMeta merges all 5 fields cleanly without overwriting existing values.
+	dst := &DorisTableMetaIR{}
+	mergeTableMeta(dst, nativeMeta)
+	if dst.GroupCommitIntervalMs != 1000 || dst.CompactionPolicy == "" || dst.AutoPartitionTimeUnit == "" ||
+		len(dst.DistributedByColumns) != 2 || dst.LightSchemaChange == nil || !*dst.LightSchemaChange {
+		t.Fatalf("mergeTableMeta did not merge all 5 fields: %+v", dst)
+	}
+
+	// Build IR and full DDL for internal.telemetry.model_eval_telemetry.
+	tblIR, err := buildDorisTableIR(file.Messages[0], nativeMeta, &Options{})
+	if err != nil {
+		t.Fatalf("buildDorisTableIR failed: %v", err)
+	}
+	dorisSQL := tblIR.Descriptor.BuildDorisCreateTableSQL("", 0)
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS internal.telemetry.model_eval_telemetry (",
+		"DUPLICATE KEY(evaluated_at, eval_id, tenant_id, report_id_hash)",
+		"AUTO PARTITION BY RANGE (date_trunc(`evaluated_at`, 'day')) ()",
+		"DISTRIBUTED BY HASH(tenant_id, report_id_hash) BUCKETS 3",
+		`"group_commit_interval_ms" = "1000"`,
+		`"compaction_policy" = "time_series"`,
+		`"light_schema_change" = "true"`,
+	} {
+		if !strings.Contains(dorisSQL, want) {
+			t.Errorf("Doris SQL missing %q:\n%s", want, dorisSQL)
+		}
+	}
+
+	// StarRocks SQL keeps multi-column hash distribution and skips Doris-only props & AUTO keyword.
+	srSQL := tblIR.Descriptor.BuildStarRocksCreateTableSQL("", 0)
+	if !strings.Contains(srSQL, "DISTRIBUTED BY HASH(tenant_id, report_id_hash) BUCKETS 3") {
+		t.Errorf("StarRocks SQL missing multi-column hash distribution:\n%s", srSQL)
+	}
+	for _, forbidden := range []string{"AUTO PARTITION", "group_commit_interval_ms", "compaction_policy", "light_schema_change"} {
+		if strings.Contains(srSQL, forbidden) {
+			t.Errorf("StarRocks SQL should not contain %q:\n%s", forbidden, srSQL)
+		}
+	}
+
+	// TENANT default group_commit_interval_ms = 200 and explicit override.
+	tenantDesc := DorisTableDescriptor{
+		TableName:        "tenant_events",
+		DatabaseScope:    "TENANT",
+		SyncTier:         "WHOLE_TABLE",
+		UniqueKeyColumns: []string{"id"},
+		Columns:          []DorisColumnDescriptor{{ColumnName: "id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true}},
+	}
+	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "200"`) {
+		t.Errorf("expected TENANT default group_commit_interval_ms=200:\n%s", got)
+	}
+	tenantDesc.GroupCommitIntervalMs = 500
+	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "500"`) || strings.Contains(got, `"200"`) {
+		t.Errorf("expected TENANT override group_commit_interval_ms=500:\n%s", got)
+	}
+
+	// Invalid combinations rejected cleanly by BuildDorisCreateTableSQL / BuildDorisAtlasHCL / validateDescriptorIdentifiers.
+	invalidCases := []struct {
+		name string
+		mod  func(*DorisTableDescriptor)
+	}{
+		{"auto_plus_dynamic", func(d *DorisTableDescriptor) { d.DynamicPartitionTimeUnit = "DAY" }},
+		{"bad_auto_unit", func(d *DorisTableDescriptor) { d.AutoPartitionTimeUnit = "QUARTER" }},
+		{"auto_non_date_col", func(d *DorisTableDescriptor) {
+			d.PartitionByColumns = []string{"eval_id"}
+			d.Columns[0].IsPartitionKey = false
+		}},
+		{"auto_two_part_cols", func(d *DorisTableDescriptor) { d.PartitionByColumns = []string{"evaluated_at", "eval_id"} }},
+		{"time_series_on_uk", func(d *DorisTableDescriptor) {
+			d.DuplicateKeyColumns = nil
+			d.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+		}},
+		{"time_series_on_col_uk", func(d *DorisTableDescriptor) {
+			d.DuplicateKeyColumns = nil
+			d.Columns[0].IsUniqueKey = true
+		}},
+		{"bad_compaction_policy", func(d *DorisTableDescriptor) { d.CompactionPolicy = "cumulative" }},
+		{"negative_group_commit", func(d *DorisTableDescriptor) { d.GroupCommitIntervalMs = -10 }},
+		{"conflicting_dist_cols", func(d *DorisTableDescriptor) { d.DistributedByColumn = "tenant_id" }},
+		{"ineligible_dist_col_type", func(d *DorisTableDescriptor) {
+			d.Columns = append(append([]DorisColumnDescriptor(nil), d.Columns...), DorisColumnDescriptor{ColumnName: "payload", DorisType: "STRING"})
+			d.DistributionColumns = []string{"tenant_id", "payload"}
+		}},
+		{"unknown_dist_col", func(d *DorisTableDescriptor) { d.DistributionColumns = []string{"tenant_id", "missing"} }},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			cp := tblIR.Descriptor
+			cp.Columns = append([]DorisColumnDescriptor(nil), tblIR.Descriptor.Columns...)
+			tc.mod(&cp)
+			if got := cp.BuildDorisCreateTableSQL("", 0); got != "" {
+				t.Errorf("%s: expected empty Doris SQL, got:\n%s", tc.name, got)
+			}
+			if got := cp.BuildDorisAtlasHCL("", 0); got != "" {
+				t.Errorf("%s: expected empty Doris HCL, got:\n%s", tc.name, got)
+			}
+		})
+	}
+
+	// Verify plugin-vs-runtime parity for generated Go code.
+	genParity := newPlugin(t, &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fdp}}, []string{"model_eval_telemetry.proto"})
+	gp := genParity.NewGeneratedFile("parity_runtime.go", "example.com/telemetry/v1")
+	gp.P("package telemetryv1")
+	emitDorisSharedRuntimeTypes(gp)
+	code, err := gp.Content()
+	if err != nil {
+		t.Fatalf("gp.Content(): %v", err)
+	}
+	tmpDir, err := os.MkdirTemp(".", "tmp_doris_auto_part_*")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := os.WriteFile(filepath.Join(tmpDir, "parity_runtime.go"), []byte(code), 0o644); err != nil {
+		t.Fatalf("write parity_runtime.go: %v", err)
+	}
+	wantParitySQL := (&DorisTableDescriptor{
+		TableName:             "model_eval_telemetry",
+		DatabaseScope:         "GLOBAL_TELEMETRY",
+		SyncTier:              "WHOLE_TABLE",
+		DuplicateKeyColumns:   []string{"evaluated_at", "eval_id", "tenant_id", "report_id_hash"},
+		PartitionByColumns:    []string{"evaluated_at"},
+		AutoPartitionTimeUnit: "DAY",
+		DistributionColumns:   []string{"tenant_id", "report_id_hash"},
+		Buckets:               3,
+		StorageVaultName:      "azra_lakehouse_vault",
+		FileCacheTTLSeconds:   604800,
+		GroupCommitIntervalMs: 1000,
+		CompactionPolicy:      "time_series",
+		LightSchemaChange:     bPtr(true),
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "evaluated_at", DorisType: "DATETIMEV2(6)", Nullable: false, IsPartitionKey: true},
+			{ColumnName: "eval_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "tenant_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "report_id_hash", DorisType: "VARCHAR(64)", Nullable: false},
+		},
+	}).BuildDorisCreateTableSQL("", 0)
+	rtTest := fmt.Sprintf(`package telemetryv1
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestRuntimeAutoPartitionParity(t *testing.T) {
+	lscTrue := true
+	lscFalse := false
+	d := DorisTableDescriptor{
+		TableName:             "model_eval_telemetry",
+		DatabaseScope:         "GLOBAL_TELEMETRY",
+		SyncTier:              "WHOLE_TABLE",
+		DuplicateKeyColumns:   []string{"evaluated_at", "eval_id", "tenant_id", "report_id_hash"},
+		PartitionByColumns:    []string{"evaluated_at"},
+		AutoPartitionTimeUnit: "DAY",
+		DistributionColumns:   []string{"tenant_id", "report_id_hash"},
+		Buckets:               3,
+		StorageVaultName:      "azra_lakehouse_vault",
+		FileCacheTTLSeconds:   604800,
+		GroupCommitIntervalMs: 1000,
+		CompactionPolicy:      "time_series",
+		LightSchemaChange:     &lscTrue,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "evaluated_at", DorisType: "DATETIMEV2(6)", Nullable: false, IsPartitionKey: true},
+			{ColumnName: "eval_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "tenant_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "report_id_hash", DorisType: "VARCHAR(64)", Nullable: false},
+		},
+	}
+	wantSQL := %q
+	if gotSQL := d.BuildDorisCreateTableSQL("", 0); gotSQL != wantSQL {
+		t.Fatalf("runtime Doris SQL mismatch:\ngot:\n%%s\nwant:\n%%s", gotSQL, wantSQL)
+	}
+	hcl := d.BuildDorisAtlasHCL("", 0)
+	parsed, err := ParseDorisAtlasHCL(hcl)
+	if err != nil || len(parsed) != 1 {
+		t.Fatalf("ParseDorisAtlasHCL failed: err=%%v len=%%d", err, len(parsed))
+	}
+	if parsed[0].AutoPartitionTimeUnit != "DAY" ||
+		!reflect.DeepEqual(parsed[0].DistributionColumns, []string{"tenant_id", "report_id_hash"}) ||
+		parsed[0].GroupCommitIntervalMs != 1000 ||
+		parsed[0].CompactionPolicy != "time_series" ||
+		parsed[0].LightSchemaChange == nil || !*parsed[0].LightSchemaChange {
+		t.Fatalf("runtime HCL round-trip mismatch: %%+v", parsed[0])
+	}
+	before := d
+	before.LightSchemaChange = &lscFalse
+	after := d
+	after.GroupCommitIntervalMs = 2000
+	stmts, err := before.BuildDorisAlterTableSQL(after, "")
+	wantAlter := []string{"ALTER TABLE internal.telemetry.model_eval_telemetry SET (\"group_commit_interval_ms\" = \"2000\", \"light_schema_change\" = \"true\");"}
+	if err != nil || !reflect.DeepEqual(stmts, wantAlter) {
+		t.Fatalf("runtime ALTER mismatch: got (%%v, %%v), want %%v", stmts, err, wantAlter)
+	}
+	mutAuto := d
+	mutAuto.AutoPartitionTimeUnit = "MONTH"
+	if vs := LintDorisTableEvolution(d, mutAuto); len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("runtime lint mismatch: %%v", vs)
+	}
+}
+`, wantParitySQL)
+	if err := os.WriteFile(filepath.Join(tmpDir, "parity_test.go"), []byte(rtTest), 0o644); err != nil {
+		t.Fatalf("write parity_test.go: %v", err)
+	}
+	cmd := exec.Command("go", "test", "-v", "./"+filepath.Base(tmpDir))
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("runtime parity test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}
 }
