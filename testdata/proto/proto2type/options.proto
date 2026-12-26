@@ -84,6 +84,19 @@ message TableOptions {
   // Logical table-level semantic relation specs (e.g. "patient_id -> patients.patient_id [N:1] [entity=patient]").
   // Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).
   repeated string semantic_relations = 34;
+
+  // Multi-column hash distribution columns for Doris / StarRocks (e.g. ["tenant_id", "report_id_hash"]).
+  repeated string distributed_by_columns = 35;
+  // Doris 4.x AUTO PARTITION time unit ("HOUR", "DAY", "WEEK", "MONTH", "YEAR").
+  // Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, '<lower_unit>')) ()
+  // Mutually exclusive with dynamic_partition_time_unit.
+  string auto_partition_time_unit = 36;
+  // Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "200").
+  int32 group_commit_interval_ms = 37;
+  // Doris compaction policy ("time_series" for DUPLICATE KEY only, or "size_based").
+  string compaction_policy = 38;
+  // Optional Doris light_schema_change table property.
+  optional bool light_schema_change = 39;
 }
 
 // IndexDef defines a single or composite relational index on a table.

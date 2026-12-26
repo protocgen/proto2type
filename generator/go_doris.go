@@ -353,6 +353,16 @@ func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) m
 		"appendDorisDynamicPartitionProperties",
 		"appendDorisHCLDynamicPartitionProperties",
 		"isValidDorisDynamicPartitionTimeUnit",
+		"isValidDorisAutoPartitionTimeUnit",
+		"isValidDorisCompactionPolicy",
+		"parseDorisAutoPartitionSpec",
+		"effectiveDorisGroupCommitIntervalMs",
+		"effectiveDorisLightSchemaChange",
+		"lintDorisTableEvolutionWithOptions",
+		"validateDorisTableEvolutionWithOptions",
+		"lintDorisSchemaEvolutionWithOptions",
+		"validateDorisSchemaEvolutionWithOptions",
+		"buildDorisMutablePropertiesAlterSQL",
 		"isValidDorisComment",
 		"quoteDorisSQLComment",
 		"isValidDorisDataClassification",
@@ -491,11 +501,23 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	if !isValidDynamicPartitionTimeUnit(meta.DynamicPartitionTimeUnit) {
 		return fmt.Errorf("message %s: unsupported dynamic_partition_time_unit %q", fullName, meta.DynamicPartitionTimeUnit)
 	}
+	if !isValidAutoPartitionTimeUnit(meta.AutoPartitionTimeUnit) {
+		return fmt.Errorf("message %s: unsupported auto_partition_time_unit %q", fullName, meta.AutoPartitionTimeUnit)
+	}
+	if strings.TrimSpace(meta.AutoPartitionTimeUnit) != "" && strings.TrimSpace(meta.DynamicPartitionTimeUnit) != "" {
+		return fmt.Errorf("message %s: auto_partition_time_unit and dynamic_partition_time_unit are mutually exclusive", fullName)
+	}
 	if meta.DynamicPartitionStart > 0 {
 		return fmt.Errorf("message %s: dynamic_partition_start cannot be positive (%d)", fullName, meta.DynamicPartitionStart)
 	}
 	if prefix := strings.TrimSpace(meta.DynamicPartitionPrefix); prefix != "" && !isValidSQLIdentifier(prefix) {
 		return fmt.Errorf("message %s: invalid SQL identifier for dynamic_partition_prefix %q", fullName, meta.DynamicPartitionPrefix)
+	}
+	if meta.GroupCommitIntervalMs < 0 {
+		return fmt.Errorf("message %s: group_commit_interval_ms cannot be negative (%d)", fullName, meta.GroupCommitIntervalMs)
+	}
+	if !isValidCompactionPolicy(meta.CompactionPolicy) {
+		return fmt.Errorf("message %s: unsupported compaction_policy %q (must be \"time_series\" or \"size_based\")", fullName, meta.CompactionPolicy)
 	}
 	if !isValidSyncTier(meta.SyncTier) {
 		return fmt.Errorf("message %s: unsupported sync_tier %q", fullName, meta.SyncTier)
@@ -562,6 +584,15 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	}
 	if err := checkList("duplicate_key_columns", meta.DuplicateKeyColumns); err != nil {
 		return err
+	}
+	if err := checkList("distributed_by_columns", meta.DistributedByColumns); err != nil {
+		return err
+	}
+	if meta.DistributedByColumn != "" && len(meta.DistributedByColumns) > 0 {
+		dedupDist := dedupDorisColumnList(meta.DistributedByColumns)
+		if len(dedupDist) != 1 || dedupDist[0] != meta.DistributedByColumn {
+			return fmt.Errorf("message %s: distributed_by_column %q conflicts with distributed_by_columns %v", fullName, meta.DistributedByColumn, dedupDist)
+		}
 	}
 	return nil
 }
@@ -842,8 +873,20 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 	if err := checkColExists("distributed_by_column", meta.DistributedByColumn); err != nil {
 		return nil, err
 	}
+	distCols := dedupDorisColumnList(meta.DistributedByColumns)
+	if err := checkColsExist("distributed_by_columns", distCols); err != nil {
+		return nil, err
+	}
+	if meta.DistributedByColumn != "" && len(distCols) > 0 && (len(distCols) != 1 || distCols[0] != meta.DistributedByColumn) {
+		return nil, fmt.Errorf("message %s: distributed_by_column %q conflicts with distributed_by_columns %v", msg.Desc.FullName(), meta.DistributedByColumn, distCols)
+	}
 	if err := checkColExists("sequence_col", seqCol); err != nil {
 		return nil, err
+	}
+
+	compactionPolicy := strings.ToLower(strings.TrimSpace(meta.CompactionPolicy))
+	if compactionPolicy == "time_series" && len(uks) > 0 {
+		return nil, fmt.Errorf("message %s: compaction_policy \"time_series\" requires a DUPLICATE KEY table and cannot be combined with UNIQUE KEY columns", msg.Desc.FullName())
 	}
 
 	isIcebergOnly := meta.SyncTier == "ICEBERG_ONLY" ||
@@ -866,6 +909,28 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		}
 		if !isDorisDynamicPartitionColumnType(partColType) {
 			return nil, fmt.Errorf("message %s: dynamic_partition_time_unit %q requires partition column %q to have a DATE or DATETIME type (got %q)", msg.Desc.FullName(), dynUnit, partCols[0], partColType)
+		}
+	}
+	autoUnit := strings.ToUpper(strings.TrimSpace(meta.AutoPartitionTimeUnit))
+	if autoUnit != "" {
+		if dynUnit != "" {
+			return nil, fmt.Errorf("message %s: auto_partition_time_unit and dynamic_partition_time_unit are mutually exclusive", msg.Desc.FullName())
+		}
+		if len(partCols) != 1 {
+			return nil, fmt.Errorf("message %s: auto_partition_time_unit %q requires exactly one partition_by column (got %d)", msg.Desc.FullName(), autoUnit, len(partCols))
+		}
+		if !isIcebergOnly && !shouldEmitDorisPartitionBy(uks, partCols) {
+			return nil, fmt.Errorf("message %s: auto_partition_time_unit %q requires partition column %q to be included in unique_key_columns", msg.Desc.FullName(), autoUnit, partCols[0])
+		}
+		var partColType string
+		for _, c := range cols {
+			if c.ColDesc.ColumnName == partCols[0] {
+				partColType = c.ColDesc.DorisType
+				break
+			}
+		}
+		if !isDorisDynamicPartitionColumnType(partColType) {
+			return nil, fmt.Errorf("message %s: auto_partition_time_unit %q requires partition column %q to have a DATE or DATETIME type (got %q)", msg.Desc.FullName(), autoUnit, partCols[0], partColType)
 		}
 	}
 
@@ -939,6 +1004,25 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 				return nil, fmt.Errorf("message %s: distributed_by_column %q has disallowed Doris hash distribution type %q", msg.Desc.FullName(), meta.DistributedByColumn, c.ColDesc.DorisType)
 			}
 		}
+		for _, dc := range distCols {
+			if c := colByName[dc]; c != nil && !isDorisKeyEligibleType(c.ColDesc.DorisType) {
+				return nil, fmt.Errorf("message %s: distributed_by_columns entry %q has disallowed Doris hash distribution type %q", msg.Desc.FullName(), dc, c.ColDesc.DorisType)
+			}
+		}
+		if len(uks) > 0 {
+			finalUKLookup := make(map[string]bool, len(uks))
+			for _, uk := range uks {
+				finalUKLookup[uk] = true
+			}
+			if meta.DistributedByColumn != "" && !finalUKLookup[meta.DistributedByColumn] {
+				return nil, fmt.Errorf("message %s: distributed_by_column %q must be a member of unique_key_columns %v", msg.Desc.FullName(), meta.DistributedByColumn, uks)
+			}
+			for _, dc := range distCols {
+				if !finalUKLookup[dc] {
+					return nil, fmt.Errorf("message %s: distributed_by_columns entry %q must be a member of unique_key_columns %v", msg.Desc.FullName(), dc, uks)
+				}
+			}
+		}
 	}
 
 	isDorisTarget := !isIcebergOnly
@@ -1002,6 +1086,7 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		NgramBfColumns:           ngramCols,
 		BloomFilterColumns:       bloomCols,
 		DistributedByColumn:      meta.DistributedByColumn,
+		DistributionColumns:      distCols,
 		DuplicateKeyColumns:      dupKeys,
 		FileCacheTTLSeconds:      meta.FileCacheTTLSeconds,
 		EmbeddingDimension:       meta.EmbeddingDimension,
@@ -1014,6 +1099,10 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		DynamicPartitionStart:    meta.DynamicPartitionStart,
 		DynamicPartitionEnd:      meta.DynamicPartitionEnd,
 		DynamicPartitionPrefix:   strings.TrimSpace(meta.DynamicPartitionPrefix),
+		AutoPartitionTimeUnit:    autoUnit,
+		GroupCommitIntervalMs:    meta.GroupCommitIntervalMs,
+		CompactionPolicy:         compactionPolicy,
+		LightSchemaChange:        cloneBoolPtr(meta.LightSchemaChange),
 		Comment:                  tableComment,
 		Domain:                   meta.Domain,
 		Tags:                     append([]string(nil), meta.Tags...),
@@ -2363,6 +2452,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tDynamicPartitionStart    int32")
 	g.P("\tDynamicPartitionEnd      int32")
 	g.P("\tDynamicPartitionPrefix   string")
+	g.P("\tAutoPartitionTimeUnit    string")
+	g.P("\tGroupCommitIntervalMs    int32")
+	g.P("\tCompactionPolicy         string")
+	g.P("\tLightSchemaChange        *bool")
 	g.P("\tEnableMoW                bool")
 	g.P("\tComment                  string")
 	g.P("\tDomain                   string")
@@ -2534,6 +2627,26 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("func isValidDorisDynamicPartitionTimeUnit(u string) bool {")
 	g.P("\tswitch ", stringsToUpper, "(", stringsTrimSpace, "(u)) {")
 	g.P("\tcase \"\", \"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisAutoPartitionTimeUnit(u string) bool {")
+	g.P("\tswitch ", stringsToUpper, "(", stringsTrimSpace, "(u)) {")
+	g.P("\tcase \"\", \"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisCompactionPolicy(p string) bool {")
+	g.P("\tswitch ", stringsToLower, "(", stringsTrimSpace, "(p)) {")
+	g.P("\tcase \"\", \"time_series\", \"size_based\":")
 	g.P("\t\treturn true")
 	g.P("\tdefault:")
 	g.P("\t\treturn false")
@@ -2744,11 +2857,33 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif !isValidDorisDynamicPartitionTimeUnit(t.DynamicPartitionTimeUnit) {")
 	g.P("\t\treturn false")
 	g.P("\t}")
+	g.P("\tif !isValidDorisAutoPartitionTimeUnit(t.AutoPartitionTimeUnit) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsTrimSpace, "(t.AutoPartitionTimeUnit) != \"\" && ", stringsTrimSpace, "(t.DynamicPartitionTimeUnit) != \"\" {")
+	g.P("\t\treturn false")
+	g.P("\t}")
 	g.P("\tif t.DynamicPartitionStart > 0 {")
 	g.P("\t\treturn false")
 	g.P("\t}")
 	g.P("\tif prefix := ", stringsTrimSpace, "(t.DynamicPartitionPrefix); prefix != \"\" && !isValidDorisSQLIdentifier(prefix) {")
 	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.GroupCommitIntervalMs < 0 {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif !isValidDorisCompactionPolicy(t.CompactionPolicy) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif ", stringsEqualFold, "(", stringsTrimSpace, "(t.CompactionPolicy), \"time_series\") {")
+	g.P("\t\tif len(t.UniqueKeyColumns) > 0 {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tfor _, c := range t.Columns {")
+	g.P("\t\t\tif c.IsUniqueKey {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif t.ColocateGroup != \"\" && !isValidDorisSQLIdentifier(t.ColocateGroup) {")
 	g.P("\t\treturn false")
@@ -2817,6 +2952,12 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif t.DistributedByColumn != \"\" && (!isValidDorisSQLIdentifier(t.DistributedByColumn) || !colSet[t.DistributedByColumn]) {")
 	g.P("\t\treturn false")
 	g.P("\t}")
+	g.P("\tif t.DistributedByColumn != \"\" && len(t.DistributionColumns) > 0 {")
+	g.P("\t\tdedupDist := dedupDorisColumnList(t.DistributionColumns)")
+	g.P("\t\tif len(dedupDist) != 1 || dedupDist[0] != t.DistributedByColumn {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\tfor _, list := range [][]string{t.UniqueKeyColumns, t.PartitionByColumns, t.InvertedIndexColumns, t.NgramBfColumns, t.BloomFilterColumns, t.DuplicateKeyColumns, t.DistributionColumns} {")
 	g.P("\t\tfor _, id := range list {")
 	g.P("\t\t\tif !isValidDorisSQLIdentifier(id) || !colSet[id] {")
@@ -2831,6 +2972,41 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tfor _, id := range idx.Columns {")
 	g.P("\t\t\tif !isValidDorisSQLIdentifier(id) || !colSet[id] {")
 	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tvar ukCols []string")
+	g.P("\tif len(t.UniqueKeyColumns) > 0 {")
+	g.P("\t\tukCols = dedupDorisColumnList(t.UniqueKeyColumns)")
+	g.P("\t} else {")
+	g.P("\t\tfor _, c := range t.Columns {")
+	g.P("\t\t\tif c.IsUniqueKey {")
+	g.P("\t\t\t\tukCols = append(ukCols, c.ColumnName)")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\tukCols = dedupDorisColumnList(ukCols)")
+	g.P("\t}")
+	g.P("\tif len(ukCols) > 0 {")
+	g.P("\t\tukSet := make(map[string]bool, len(ukCols))")
+	g.P("\t\tfor _, uk := range ukCols {")
+	g.P("\t\t\tukSet[uk] = true")
+	g.P("\t\t}")
+	g.P("\t\tif t.DistributedByColumn != \"\" && !ukSet[t.DistributedByColumn] {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t\tfor _, dc := range t.DistributionColumns {")
+	g.P("\t\t\tif !ukSet[dc] {")
+	g.P("\t\t\t\treturn false")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif ", stringsTrimSpace, "(t.AutoPartitionTimeUnit) != \"\" {")
+	g.P("\t\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
+	g.P("\t\tif len(partCols) == 1 {")
+	g.P("\t\t\tfor _, c := range t.Columns {")
+	g.P("\t\t\t\tif c.ColumnName == partCols[0] && c.Nullable {")
+	g.P("\t\t\t\t\treturn false")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t}")
@@ -3403,40 +3579,58 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
+	g.P("\tautoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.AutoPartitionTimeUnit))")
+	g.P("\tif autoUnit != \"\" {")
+	g.P("\t\tif dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {")
+	g.P("\t\t\treturn \"\"")
+	g.P("\t\t}")
+	g.P("\t\tfor _, c := range orderedCols {")
+	g.P("\t\t\tif c.ColumnName == partCols[0] && c.Nullable {")
+	g.P("\t\t\t\treturn \"\"")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(\"CREATE TABLE IF NOT EXISTS \")")
 	g.P("\tb.WriteString(fullTableName)")
 	g.P("\tb.WriteString(\" (\\n\")")
 	g.P("\tb.WriteString(", stringsJoin, "(bodyLines, \",\\n\"))")
 	g.P("\tb.WriteString(\"\\n)\\n\")")
-	g.P("\tvar distCol string")
+	g.P("\tvar distCols []string")
+	g.P("\tif len(t.DistributionColumns) > 0 {")
+	g.P("\t\tdistCols = dedupDorisColumnList(t.DistributionColumns)")
+	g.P("\t} else if t.DistributedByColumn != \"\" {")
+	g.P("\t\tdistCols = []string{t.DistributedByColumn}")
+	g.P("\t}")
 	g.P("\tif len(uks) > 0 {")
 	g.P("\t\tb.WriteString(\"UNIQUE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(uks))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" {")
+	g.P("\t\tif len(distCols) == 0 {")
 	g.P("\t\t\tif len(uks) > 1 && uks[0] == \"tenant_id\" {")
-	g.P("\t\t\t\tdistCol = uks[1]")
+	g.P("\t\t\t\tdistCols = []string{uks[1]}")
 	g.P("\t\t\t} else {")
-	g.P("\t\t\t\tdistCol = uks[0]")
+	g.P("\t\t\t\tdistCols = []string{uks[0]}")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t} else if len(dupKeys) > 0 {")
 	g.P("\t\tb.WriteString(\"DUPLICATE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(dupKeys))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" {")
-	g.P("\t\t\tdistCol = dupKeys[0]")
+	g.P("\t\tif len(distCols) == 0 {")
+	g.P("\t\t\tdistCols = []string{dupKeys[0]}")
 	g.P("\t\t}")
 	g.P("\t} else if len(orderedCols) > 0 {")
 	g.P("\t\tb.WriteString(\"DUPLICATE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdent(orderedCols[0].ColumnName))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" {")
-	g.P("\t\t\tdistCol = orderedCols[0].ColumnName")
+	g.P("\t\tif len(distCols) == 0 {")
+	g.P("\t\t\tdistCols = []string{orderedCols[0].ColumnName}")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tfor _, dc := range distCols {")
+	g.P("\t\tif !isDorisKeyEligibleType(colTypes[dc]) {")
+	g.P("\t\t\treturn \"\"")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif t.Comment != \"\" {")
@@ -3445,19 +3639,27 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(\"\\n\")")
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
-	g.P("\t\tpartKind := \"LIST\"")
-	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" {")
-	g.P("\t\t\tpartKind = \"RANGE\"")
+	g.P("\t\tif autoUnit != \"\" {")
+	g.P("\t\t\tb.WriteString(\"AUTO PARTITION BY RANGE (date_trunc(`\")")
+	g.P("\t\t\tb.WriteString(partCols[0])")
+	g.P("\t\t\tb.WriteString(\"`, '\")")
+	g.P("\t\t\tb.WriteString(", stringsToLower, "(autoUnit))")
+	g.P("\t\t\tb.WriteString(\"')) ()\\n\")")
+	g.P("\t\t} else {")
+	g.P("\t\t\tpartKind := \"LIST\"")
+	g.P("\t\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" {")
+	g.P("\t\t\t\tpartKind = \"RANGE\"")
+	g.P("\t\t\t}")
+	g.P("\t\t\tb.WriteString(\"PARTITION BY \")")
+	g.P("\t\t\tb.WriteString(partKind)")
+	g.P("\t\t\tb.WriteString(\"(\")")
+	g.P("\t\t\tb.WriteString(formatDorisDDLColumnIdentList(partCols))")
+	g.P("\t\t\tb.WriteString(\") ()\\n\")")
 	g.P("\t\t}")
-	g.P("\t\tb.WriteString(\"PARTITION BY \")")
-	g.P("\t\tb.WriteString(partKind)")
-	g.P("\t\tb.WriteString(\"(\")")
-	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(partCols))")
-	g.P("\t\tb.WriteString(\") ()\\n\")")
 	g.P("\t}")
-	g.P("\tif distCol != \"\" {")
+	g.P("\tif len(distCols) > 0 {")
 	g.P("\t\tb.WriteString(\"DISTRIBUTED BY HASH(\")")
-	g.P("\t\tb.WriteString(formatDorisDDLColumnIdent(distCol))")
+	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(distCols))")
 	g.P("\t\tb.WriteString(\") BUCKETS \")")
 	g.P("\t\tb.WriteString(bucketStr)")
 	g.P("\t\tb.WriteString(\"\\n\")")
@@ -3490,8 +3692,16 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t} else if t.DatabaseScope == \"GLOBAL_TERMINOLOGY\" {")
 	g.P("\t\tprops = append(props, `    \"file_cache_ttl_seconds\" = \"604800\"`)")
 	g.P("\t}")
-	g.P("\tif t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
+	g.P("\tif t.GroupCommitIntervalMs > 0 {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"group_commit_interval_ms\" = \"%d\"`, t.GroupCommitIntervalMs))")
+	g.P("\t} else if t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
 	g.P("\t\tprops = append(props, `    \"group_commit_interval_ms\" = \"200\"`)")
+	g.P("\t}")
+	g.P("\tif cp := ", stringsToLower, "(", stringsTrimSpace, "(t.CompactionPolicy)); cp != \"\" {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"compaction_policy\" = %q`, cp))")
+	g.P("\t}")
+	g.P("\tif t.LightSchemaChange != nil {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"light_schema_change\" = \"%t\"`, *t.LightSchemaChange))")
 	g.P("\t}")
 	g.P("\tif len(bloomCols) > 0 {")
 	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"bloom_filter_columns\" = %q`, ", stringsJoin, "(bloomCols, \", \")))")
@@ -3698,49 +3908,53 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif dynUnit != \"\" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
+	g.P("\tautoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.AutoPartitionTimeUnit))")
+	g.P("\tif autoUnit != \"\" {")
+	g.P("\t\tif dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {")
+	g.P("\t\t\treturn \"\"")
+	g.P("\t\t}")
+	g.P("\t\tfor _, c := range orderedCols {")
+	g.P("\t\t\tif c.ColumnName == partCols[0] && c.Nullable {")
+	g.P("\t\t\t\treturn \"\"")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\tvar b ", stringsBuilder)
 	g.P("\tb.WriteString(\"CREATE TABLE IF NOT EXISTS \")")
 	g.P("\tb.WriteString(fullTableName)")
 	g.P("\tb.WriteString(\" (\\n\")")
 	g.P("\tb.WriteString(", stringsJoin, "(bodyLines, \",\\n\"))")
 	g.P("\tb.WriteString(\"\\n)\\n\")")
-	g.P("\tvar distCol string")
+	g.P("\tvar distCols []string")
+	g.P("\tif len(t.DistributionColumns) > 0 {")
+	g.P("\t\tdistCols = dedupDorisColumnList(t.DistributionColumns)")
+	g.P("\t} else if t.DistributedByColumn != \"\" {")
+	g.P("\t\tdistCols = []string{t.DistributedByColumn}")
+	g.P("\t}")
 	g.P("\tif len(uks) > 0 {")
 	g.P("\t\tb.WriteString(\"PRIMARY KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(uks))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" && len(t.DistributionColumns) > 0 {")
-	g.P("\t\t\tdistCol = t.DistributionColumns[0]")
-	g.P("\t\t}")
-	g.P("\t\tif distCol == \"\" {")
+	g.P("\t\tif len(distCols) == 0 {")
 	g.P("\t\t\tif len(uks) > 1 && uks[0] == \"tenant_id\" {")
-	g.P("\t\t\t\tdistCol = uks[1]")
+	g.P("\t\t\t\tdistCols = []string{uks[1]}")
 	g.P("\t\t\t} else {")
-	g.P("\t\t\t\tdistCol = uks[0]")
+	g.P("\t\t\t\tdistCols = []string{uks[0]}")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t} else if len(dupKeys) > 0 {")
 	g.P("\t\tb.WriteString(\"DUPLICATE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(dupKeys))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" && len(t.DistributionColumns) > 0 {")
-	g.P("\t\t\tdistCol = t.DistributionColumns[0]")
-	g.P("\t\t}")
-	g.P("\t\tif distCol == \"\" {")
-	g.P("\t\t\tdistCol = dupKeys[0]")
+	g.P("\t\tif len(distCols) == 0 {")
+	g.P("\t\t\tdistCols = []string{dupKeys[0]}")
 	g.P("\t\t}")
 	g.P("\t} else if len(orderedCols) > 0 {")
 	g.P("\t\tb.WriteString(\"DUPLICATE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdent(orderedCols[0].ColumnName))")
 	g.P("\t\tb.WriteString(\")\\n\")")
-	g.P("\t\tdistCol = t.DistributedByColumn")
-	g.P("\t\tif distCol == \"\" && len(t.DistributionColumns) > 0 {")
-	g.P("\t\t\tdistCol = t.DistributionColumns[0]")
-	g.P("\t\t}")
-	g.P("\t\tif distCol == \"\" {")
-	g.P("\t\t\tdistCol = orderedCols[0].ColumnName")
+	g.P("\t\tif len(distCols) == 0 {")
+	g.P("\t\t\tdistCols = []string{orderedCols[0].ColumnName}")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif t.Comment != \"\" {")
@@ -3750,7 +3964,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif len(partCols) > 0 {")
 	g.P("\t\tpartKind := \"LIST\"")
-	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" {")
+	g.P("\t\tif ", stringsHasPrefix, "(colTypes[partCols[0]], \"DATE\") || dynUnit != \"\" || autoUnit != \"\" {")
 	g.P("\t\t\tpartKind = \"RANGE\"")
 	g.P("\t\t}")
 	g.P("\t\tb.WriteString(\"PARTITION BY \")")
@@ -3759,9 +3973,9 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(partCols))")
 	g.P("\t\tb.WriteString(\") ()\\n\")")
 	g.P("\t}")
-	g.P("\tif distCol != \"\" {")
+	g.P("\tif len(distCols) > 0 {")
 	g.P("\t\tb.WriteString(\"DISTRIBUTED BY HASH(\")")
-	g.P("\t\tb.WriteString(formatDorisDDLColumnIdent(distCol))")
+	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(distCols))")
 	g.P("\t\tif bucketStr != \"\" {")
 	g.P("\t\t\tb.WriteString(\") BUCKETS \")")
 	g.P("\t\t\tb.WriteString(bucketStr)")
@@ -3965,6 +4179,17 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("// before to after and returns all detected violations in deterministic rule order")
 	g.P("// (DORIS001 through DORIS006).")
 	g.P("func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutionViolation {")
+	g.P("\treturn lintDorisTableEvolutionWithOptions(before, after, true)")
+	g.P("}")
+	g.P()
+	g.P("func effectiveDorisLightSchemaChange(t DorisTableDescriptor) bool {")
+	g.P("\tif t.LightSchemaChange != nil {")
+	g.P("\t\treturn *t.LightSchemaChange")
+	g.P("\t}")
+	g.P("\treturn true")
+	g.P("}")
+	g.P()
+	g.P("func lintDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, includeDorisOnlyProps bool) []DorisEvolutionViolation {")
 	g.P("\ttableName := ", stringsTrimSpace, "(after.TableName)")
 	g.P("\tif tableName == \"\" {")
 	g.P("\t\ttableName = ", stringsTrimSpace, "(before.TableName)")
@@ -4028,6 +4253,40 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\tTableName: tableName,")
 	g.P("\t\t\t\tMessage:   ", fmtSprintf, "(\"colocate_with group cannot be mutated on existing table (before=%q, after=%q)\", beforeColocate, afterColocate),")
 	g.P("\t\t\t})")
+	g.P("\t\t}")
+	g.P("\t\tif includeDorisOnlyProps {")
+	g.P("\t\t\tbeforeAutoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(before.AutoPartitionTimeUnit))")
+	g.P("\t\t\tafterAutoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(after.AutoPartitionTimeUnit))")
+	g.P("\t\t\tif beforeAutoUnit != afterAutoUnit {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS003_IMMUTABLE_DISTRIBUTION,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   ", fmtSprintf, "(\"auto_partition_time_unit cannot be mutated on existing table (before=%q, after=%q)\", beforeAutoUnit, afterAutoUnit),")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
+	g.P("\t\t\tbeforeCP := ", stringsToLower, "(", stringsTrimSpace, "(before.CompactionPolicy))")
+	g.P("\t\t\tafterCP := ", stringsToLower, "(", stringsTrimSpace, "(after.CompactionPolicy))")
+	g.P("\t\t\tif beforeCP != afterCP {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS003_IMMUTABLE_DISTRIBUTION,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   ", fmtSprintf, "(\"compaction_policy cannot be mutated on existing table (before=%q, after=%q)\", beforeCP, afterCP),")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif afterCP == \"time_series\" && len(afterUKs) > 0 {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS001_IMMUTABLE_KEY,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   \"compaction_policy \\\"time_series\\\" is only supported on DUPLICATE KEY tables and cannot be used with UNIQUE KEY\",")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif effectiveDorisLightSchemaChange(before) && !effectiveDorisLightSchemaChange(after) {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS003_IMMUTABLE_DISTRIBUTION,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   \"light_schema_change cannot be disabled on an existing table\",")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tbeforeColByName := make(map[string]DorisColumnDescriptor, len(before.Columns))")
@@ -4110,7 +4369,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("// ValidateDorisTableEvolution returns an error joining all violations if evolving")
 	g.P("// before into after violates any Doris schema evolution rule, or nil if safe.")
 	g.P("func ValidateDorisTableEvolution(before, after DorisTableDescriptor) error {")
-	g.P("\tviolations := LintDorisTableEvolution(before, after)")
+	g.P("\treturn validateDorisTableEvolutionWithOptions(before, after, true)")
+	g.P("}")
+	g.P()
+	g.P("func validateDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, includeDorisOnlyProps bool) error {")
+	g.P("\tviolations := lintDorisTableEvolutionWithOptions(before, after, includeDorisOnlyProps)")
 	g.P("\tif len(violations) == 0 {")
 	g.P("\t\treturn nil")
 	g.P("\t}")
@@ -4198,6 +4461,10 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("// table identity: DatabaseScope, IcebergCatalog, and TableName) are validated in")
 	g.P("// deterministic order.")
 	g.P("func LintDorisSchemaEvolution(before, after []DorisTableDescriptor) []DorisEvolutionViolation {")
+	g.P("\treturn lintDorisSchemaEvolutionWithOptions(before, after, true)")
+	g.P("}")
+	g.P()
+	g.P("func lintDorisSchemaEvolutionWithOptions(before, after []DorisTableDescriptor, includeDorisOnlyProps bool) []DorisEvolutionViolation {")
 	g.P("\tbeforeByKey := make(map[string]DorisTableDescriptor, len(before))")
 	g.P("\tbeforeByScope := make(map[string]DorisTableDescriptor, len(before))")
 	g.P("\tbeforeScopeCount := make(map[string]int, len(before))")
@@ -4225,7 +4492,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tseen[key] = true")
 	g.P("\t\tif beforeTbl, _, ok := matchBeforeDorisTable(afterTbl, beforeByKey, beforeByScope, beforeScopeCount, afterScopeCount); ok {")
-	g.P("\t\t\tviolations = append(violations, LintDorisTableEvolution(beforeTbl, afterTbl)...)")
+	g.P("\t\t\tviolations = append(violations, lintDorisTableEvolutionWithOptions(beforeTbl, afterTbl, includeDorisOnlyProps)...)")
 	g.P("\t\t\tcontinue")
 	g.P("\t\t}")
 	g.P("\t\ttblName := ", stringsTrimSpace, "(afterTbl.TableName)")
@@ -4250,7 +4517,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("// ValidateDorisSchemaEvolution returns an error joining all violations across")
 	g.P("// the schema evolution from before to after, or nil if safe.")
 	g.P("func ValidateDorisSchemaEvolution(before, after []DorisTableDescriptor) error {")
-	g.P("\tviolations := LintDorisSchemaEvolution(before, after)")
+	g.P("\treturn validateDorisSchemaEvolutionWithOptions(before, after, true)")
+	g.P("}")
+	g.P()
+	g.P("func validateDorisSchemaEvolutionWithOptions(before, after []DorisTableDescriptor, includeDorisOnlyProps bool) error {")
+	g.P("\tviolations := lintDorisSchemaEvolutionWithOptions(before, after, includeDorisOnlyProps)")
 	g.P("\tif len(violations) == 0 {")
 	g.P("\t\treturn nil")
 	g.P("\t}")
@@ -4360,6 +4631,13 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif dynStmt != \"\" {")
 	g.P("\t\tstmts = append(stmts, dynStmt)")
 	g.P("\t}")
+	g.P("\tpropStmt, err := buildDorisMutablePropertiesAlterSQL(before, after, fullTableName)")
+	g.P("\tif err != nil {")
+	g.P("\t\treturn nil, err")
+	g.P("\t}")
+	g.P("\tif propStmt != \"\" {")
+	g.P("\t\tstmts = append(stmts, propStmt)")
+	g.P("\t}")
 	g.P("\t// 4. Table-level comment update (MODIFY COMMENT).")
 	g.P("\tif before.Comment != after.Comment {")
 	g.P("\t\tstmts = append(stmts, ", fmtSprintf, "(\"ALTER TABLE %s MODIFY COMMENT %s;\", fullTableName, quoteDorisSQLComment(after.Comment)))")
@@ -4383,7 +4661,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif !ok {")
 	g.P("\t\treturn nil, ", fmtErrorf, "(\"invalid tenantSlug %q in BuildStarRocksAlterTableSQL\", tenantSlug)")
 	g.P("\t}")
-	g.P("\tif err := ValidateDorisTableEvolution(before, after); err != nil {")
+	g.P("\tif err := validateDorisTableEvolutionWithOptions(before, after, false); err != nil {")
 	g.P("\t\treturn nil, err")
 	g.P("\t}")
 	g.P("\tbeforeHasSR := hasDorisTargetTable(before)")
@@ -4537,6 +4815,33 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tif err := validateDorisDynamicPartitionAlterLayout(after, useStarRocks); err != nil {")
 	g.P("\t\t\treturn \"\", err")
 	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\treturn ", fmtSprintf, "(\"ALTER TABLE %s SET (%s);\", fullTableName, ", stringsJoin, "(props, \", \")), nil")
+	g.P("}")
+	g.P("func effectiveDorisGroupCommitIntervalMs(t DorisTableDescriptor) int32 {")
+	g.P("\tif t.GroupCommitIntervalMs > 0 {")
+	g.P("\t\treturn t.GroupCommitIntervalMs")
+	g.P("\t}")
+	g.P("\tif t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
+	g.P("\t\treturn 200")
+	g.P("\t}")
+	g.P("\treturn 0")
+	g.P("}")
+	g.P("func buildDorisMutablePropertiesAlterSQL(before, after DorisTableDescriptor, fullTableName string) (string, error) {")
+	g.P("\tvar props []string")
+	g.P("\tbeforeGC := effectiveDorisGroupCommitIntervalMs(before)")
+	g.P("\tafterGC := effectiveDorisGroupCommitIntervalMs(after)")
+	g.P("\tif beforeGC > 0 && afterGC == 0 {")
+	g.P("\t\treturn \"\", ", fmtErrorf, "(\"cannot reset group_commit_interval_ms from %d to cluster default (0) on table %q; specify an explicit positive value or reconcile in live Doris\", beforeGC, after.TableName)")
+	g.P("\t}")
+	g.P("\tif beforeGC != afterGC && afterGC > 0 {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`\"group_commit_interval_ms\" = \"%d\"`, afterGC))")
+	g.P("\t}")
+	g.P("\tif !effectiveDorisLightSchemaChange(before) && effectiveDorisLightSchemaChange(after) {")
+	g.P("\t\tprops = append(props, `\"light_schema_change\" = \"true\"`)")
+	g.P("\t}")
+	g.P("\tif len(props) == 0 {")
+	g.P("\t\treturn \"\", nil")
 	g.P("\t}")
 	g.P("\treturn ", fmtSprintf, "(\"ALTER TABLE %s SET (%s);\", fullTableName, ", stringsJoin, "(props, \", \")), nil")
 	g.P("}")
@@ -4773,7 +5078,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif err != nil {")
 	g.P("\t\treturn nil, err")
 	g.P("\t}")
-	g.P("\tif err := ValidateDorisSchemaEvolution(before, after); err != nil {")
+	g.P("\tif err := validateDorisSchemaEvolutionWithOptions(before, after, false); err != nil {")
 	g.P("\t\treturn nil, err")
 	g.P("\t}")
 	g.P("\tif err := rejectDuplicateDorisTargetScope(after, \"StarRocks\", \"BuildStarRocksSchemaMigrationSQL\"); err != nil {")
@@ -6443,6 +6748,9 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	g.P("\t\tNgramBfColumns:       ", formatGoStringSliceLiteral(d.NgramBfColumns), ",")
 	g.P("\t\tBloomFilterColumns:   ", formatGoStringSliceLiteral(d.BloomFilterColumns), ",")
 	g.P("\t\tDistributedByColumn:  ", fmt.Sprintf("%q", d.DistributedByColumn), ",")
+	if len(d.DistributionColumns) > 0 {
+		g.P("\t\tDistributionColumns:  ", formatGoStringSliceLiteral(d.DistributionColumns), ",")
+	}
 	g.P("\t\tDuplicateKeyColumns:  ", formatGoStringSliceLiteral(d.DuplicateKeyColumns), ",")
 	g.P("\t\tFileCacheTTLSeconds:  ", d.FileCacheTTLSeconds, ",")
 	g.P("\t\tEmbeddingDimension:   ", d.EmbeddingDimension, ",")
@@ -6460,6 +6768,18 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 		if d.DynamicPartitionPrefix != "" {
 			g.P("\t\tDynamicPartitionPrefix:   ", fmt.Sprintf("%q", d.DynamicPartitionPrefix), ",")
 		}
+	}
+	if d.AutoPartitionTimeUnit != "" {
+		g.P("\t\tAutoPartitionTimeUnit:    ", fmt.Sprintf("%q", d.AutoPartitionTimeUnit), ",")
+	}
+	if d.GroupCommitIntervalMs > 0 {
+		g.P("\t\tGroupCommitIntervalMs:    ", d.GroupCommitIntervalMs, ",")
+	}
+	if d.CompactionPolicy != "" {
+		g.P("\t\tCompactionPolicy:         ", fmt.Sprintf("%q", d.CompactionPolicy), ",")
+	}
+	if d.LightSchemaChange != nil {
+		g.P("\t\tLightSchemaChange:        func() *bool { v := ", *d.LightSchemaChange, "; return &v }(),")
 	}
 	if d.Comment != "" {
 		g.P("\t\tComment:                  ", fmt.Sprintf("%q", d.Comment), ",")

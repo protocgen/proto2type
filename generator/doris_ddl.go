@@ -137,6 +137,10 @@ type DorisTableDescriptor struct {
 	DynamicPartitionStart    int32
 	DynamicPartitionEnd      int32
 	DynamicPartitionPrefix   string
+	AutoPartitionTimeUnit    string
+	GroupCommitIntervalMs    int32
+	CompactionPolicy         string
+	LightSchemaChange        *bool
 	EnableMoW                bool
 	Comment                  string
 	Domain                   string
@@ -620,11 +624,33 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 	if !isValidDynamicPartitionTimeUnit(t.DynamicPartitionTimeUnit) {
 		return false
 	}
+	if !isValidAutoPartitionTimeUnit(t.AutoPartitionTimeUnit) {
+		return false
+	}
+	if strings.TrimSpace(t.AutoPartitionTimeUnit) != "" && strings.TrimSpace(t.DynamicPartitionTimeUnit) != "" {
+		return false
+	}
 	if t.DynamicPartitionStart > 0 {
 		return false
 	}
 	if prefix := strings.TrimSpace(t.DynamicPartitionPrefix); prefix != "" && !isValidSQLIdentifier(prefix) {
 		return false
+	}
+	if t.GroupCommitIntervalMs < 0 {
+		return false
+	}
+	if !isValidCompactionPolicy(t.CompactionPolicy) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(t.CompactionPolicy), "time_series") {
+		if len(t.UniqueKeyColumns) > 0 {
+			return false
+		}
+		for _, c := range t.Columns {
+			if c.IsUniqueKey {
+				return false
+			}
+		}
 	}
 	if t.ColocateGroup != "" && !isValidSQLIdentifier(t.ColocateGroup) {
 		return false
@@ -693,6 +719,12 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 	if t.DistributedByColumn != "" && (!isValidSQLIdentifier(t.DistributedByColumn) || !colSet[t.DistributedByColumn]) {
 		return false
 	}
+	if t.DistributedByColumn != "" && len(t.DistributionColumns) > 0 {
+		dedupDist := dedupDorisColumnList(t.DistributionColumns)
+		if len(dedupDist) != 1 || dedupDist[0] != t.DistributedByColumn {
+			return false
+		}
+	}
 	for _, list := range [][]string{
 		t.UniqueKeyColumns,
 		t.PartitionByColumns,
@@ -715,6 +747,41 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 		for _, id := range idx.Columns {
 			if !isValidSQLIdentifier(id) || !colSet[id] {
 				return false
+			}
+		}
+	}
+	var ukCols []string
+	if len(t.UniqueKeyColumns) > 0 {
+		ukCols = dedupDorisColumnList(t.UniqueKeyColumns)
+	} else {
+		for _, c := range t.Columns {
+			if c.IsUniqueKey {
+				ukCols = append(ukCols, c.ColumnName)
+			}
+		}
+		ukCols = dedupDorisColumnList(ukCols)
+	}
+	if len(ukCols) > 0 {
+		ukSet := make(map[string]bool, len(ukCols))
+		for _, uk := range ukCols {
+			ukSet[uk] = true
+		}
+		if t.DistributedByColumn != "" && !ukSet[t.DistributedByColumn] {
+			return false
+		}
+		for _, dc := range t.DistributionColumns {
+			if !ukSet[dc] {
+				return false
+			}
+		}
+	}
+	if strings.TrimSpace(t.AutoPartitionTimeUnit) != "" {
+		partCols := effectiveDorisPhysicalPartitionCols(t)
+		if len(partCols) == 1 {
+			for _, c := range t.Columns {
+				if c.ColumnName == partCols[0] && c.Nullable {
+					return false
+				}
 			}
 		}
 	}
@@ -893,6 +960,11 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	if t.DistributedByColumn != "" && !isDorisKeyEligibleType(colTypes[t.DistributedByColumn]) {
 		return ""
 	}
+	for _, dc := range dedupDorisColumnList(t.DistributionColumns) {
+		if !isDorisKeyEligibleType(colTypes[dc]) {
+			return ""
+		}
+	}
 
 	slug, ok := sanitizeDorisTenantSlug(tenantSlug)
 	if !ok {
@@ -1006,6 +1078,17 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
+	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -1014,34 +1097,41 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	b.WriteString(strings.Join(bodyLines, ",\n"))
 	b.WriteString("\n)\n")
 
-	var distCol string
+	var distCols []string
+	if len(t.DistributionColumns) > 0 {
+		distCols = dedupDorisColumnList(t.DistributionColumns)
+	} else if t.DistributedByColumn != "" {
+		distCols = []string{t.DistributedByColumn}
+	}
 	if len(uks) > 0 {
 		b.WriteString("UNIQUE KEY(")
 		b.WriteString(formatDorisDDLColumnIdentList(uks))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" {
+		if len(distCols) == 0 {
 			if len(uks) > 1 && uks[0] == "tenant_id" {
-				distCol = uks[1]
+				distCols = []string{uks[1]}
 			} else {
-				distCol = uks[0]
+				distCols = []string{uks[0]}
 			}
 		}
 	} else if len(dupKeys) > 0 {
 		b.WriteString("DUPLICATE KEY(")
 		b.WriteString(formatDorisDDLColumnIdentList(dupKeys))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" {
-			distCol = dupKeys[0]
+		if len(distCols) == 0 {
+			distCols = []string{dupKeys[0]}
 		}
 	} else if len(orderedCols) > 0 {
 		b.WriteString("DUPLICATE KEY(")
 		b.WriteString(formatDorisDDLColumnIdent(orderedCols[0].ColumnName))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" {
-			distCol = orderedCols[0].ColumnName
+		if len(distCols) == 0 {
+			distCols = []string{orderedCols[0].ColumnName}
+		}
+	}
+	for _, dc := range distCols {
+		if !isDorisKeyEligibleType(colTypes[dc]) {
+			return ""
 		}
 	}
 	if t.Comment != "" {
@@ -1050,19 +1140,27 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		b.WriteString("\n")
 	}
 	if len(partCols) > 0 {
-		partKind := "LIST"
-		if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" {
-			partKind = "RANGE"
+		if autoUnit != "" {
+			b.WriteString("AUTO PARTITION BY RANGE (date_trunc(`")
+			b.WriteString(partCols[0])
+			b.WriteString("`, '")
+			b.WriteString(strings.ToLower(autoUnit))
+			b.WriteString("')) ()\n")
+		} else {
+			partKind := "LIST"
+			if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" {
+				partKind = "RANGE"
+			}
+			b.WriteString("PARTITION BY ")
+			b.WriteString(partKind)
+			b.WriteString("(")
+			b.WriteString(formatDorisDDLColumnIdentList(partCols))
+			b.WriteString(") ()\n")
 		}
-		b.WriteString("PARTITION BY ")
-		b.WriteString(partKind)
-		b.WriteString("(")
-		b.WriteString(formatDorisDDLColumnIdentList(partCols))
-		b.WriteString(") ()\n")
 	}
-	if distCol != "" {
+	if len(distCols) > 0 {
 		b.WriteString("DISTRIBUTED BY HASH(")
-		b.WriteString(formatDorisDDLColumnIdent(distCol))
+		b.WriteString(formatDorisDDLColumnIdentList(distCols))
 		b.WriteString(") BUCKETS ")
 		b.WriteString(bucketStr)
 		b.WriteString("\n")
@@ -1097,8 +1195,16 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	} else if t.DatabaseScope == "GLOBAL_TERMINOLOGY" {
 		props = append(props, `    "file_cache_ttl_seconds" = "604800"`)
 	}
-	if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
+	if t.GroupCommitIntervalMs > 0 {
+		props = append(props, fmt.Sprintf(`    "group_commit_interval_ms" = "%d"`, t.GroupCommitIntervalMs))
+	} else if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
 		props = append(props, `    "group_commit_interval_ms" = "200"`)
+	}
+	if cp := strings.ToLower(strings.TrimSpace(t.CompactionPolicy)); cp != "" {
+		props = append(props, fmt.Sprintf(`    "compaction_policy" = %q`, cp))
+	}
+	if t.LightSchemaChange != nil {
+		props = append(props, fmt.Sprintf(`    "light_schema_change" = "%t"`, *t.LightSchemaChange))
 	}
 	if len(bloomCols) > 0 {
 		props = append(props, fmt.Sprintf(`    "bloom_filter_columns" = %q`, strings.Join(bloomCols, ", ")))
@@ -1203,6 +1309,11 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	}
 	if t.DistributedByColumn != "" && !isDorisKeyEligibleType(colTypes[t.DistributedByColumn]) {
 		return ""
+	}
+	for _, dc := range dedupDorisColumnList(t.DistributionColumns) {
+		if !isDorisKeyEligibleType(colTypes[dc]) {
+			return ""
+		}
 	}
 	for _, dc := range dedupDorisColumnList(t.DistributionColumns) {
 		if !isDorisKeyEligibleType(colTypes[dc]) {
@@ -1322,6 +1433,17 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	if dynUnit != "" && (len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
 		return ""
 	}
+	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -1330,43 +1452,36 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	b.WriteString(strings.Join(bodyLines, ",\n"))
 	b.WriteString("\n)\n")
 
-	var distCol string
+	var distCols []string
+	if len(t.DistributionColumns) > 0 {
+		distCols = dedupDorisColumnList(t.DistributionColumns)
+	} else if t.DistributedByColumn != "" {
+		distCols = []string{t.DistributedByColumn}
+	}
 	if len(uks) > 0 {
 		b.WriteString("PRIMARY KEY(")
 		b.WriteString(formatDorisDDLColumnIdentList(uks))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" && len(t.DistributionColumns) > 0 {
-			distCol = t.DistributionColumns[0]
-		}
-		if distCol == "" {
+		if len(distCols) == 0 {
 			if len(uks) > 1 && uks[0] == "tenant_id" {
-				distCol = uks[1]
+				distCols = []string{uks[1]}
 			} else {
-				distCol = uks[0]
+				distCols = []string{uks[0]}
 			}
 		}
 	} else if len(dupKeys) > 0 {
 		b.WriteString("DUPLICATE KEY(")
 		b.WriteString(formatDorisDDLColumnIdentList(dupKeys))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" && len(t.DistributionColumns) > 0 {
-			distCol = t.DistributionColumns[0]
-		}
-		if distCol == "" {
-			distCol = dupKeys[0]
+		if len(distCols) == 0 {
+			distCols = []string{dupKeys[0]}
 		}
 	} else if len(orderedCols) > 0 {
 		b.WriteString("DUPLICATE KEY(")
 		b.WriteString(formatDorisDDLColumnIdent(orderedCols[0].ColumnName))
 		b.WriteString(")\n")
-		distCol = t.DistributedByColumn
-		if distCol == "" && len(t.DistributionColumns) > 0 {
-			distCol = t.DistributionColumns[0]
-		}
-		if distCol == "" {
-			distCol = orderedCols[0].ColumnName
+		if len(distCols) == 0 {
+			distCols = []string{orderedCols[0].ColumnName}
 		}
 	}
 	if t.Comment != "" {
@@ -1376,7 +1491,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	}
 	if len(partCols) > 0 {
 		partKind := "LIST"
-		if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" {
+		if strings.HasPrefix(colTypes[partCols[0]], "DATE") || dynUnit != "" || autoUnit != "" {
 			partKind = "RANGE"
 		}
 		b.WriteString("PARTITION BY ")
@@ -1385,9 +1500,9 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		b.WriteString(formatDorisDDLColumnIdentList(partCols))
 		b.WriteString(") ()\n")
 	}
-	if distCol != "" {
+	if len(distCols) > 0 {
 		b.WriteString("DISTRIBUTED BY HASH(")
-		b.WriteString(formatDorisDDLColumnIdent(distCol))
+		b.WriteString(formatDorisDDLColumnIdentList(distCols))
 		if bucketStr != "" {
 			b.WriteString(") BUCKETS ")
 			b.WriteString(bucketStr)

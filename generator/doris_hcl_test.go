@@ -304,9 +304,9 @@ func TestParseDorisAtlasHCL_RoundTripAndEvolutionLinting(t *testing.T) {
 
 	// Mutate HCL to trigger DORIS001..006 and verify LintDorisEvolution catches every rule!
 	mutatedT1 := t1
-	mutatedT1.UniqueKeyColumns = []string{"patient_id"}                         // DORIS001
+	mutatedT1.UniqueKeyColumns = []string{"patient_id", "criterion_id"}         // dropped event_month -> DORIS001
 	mutatedT1.SequenceCol = "other_seq"                                         // DORIS002
-	mutatedT1.DistributedByColumn = "criterion_id"                              // DORIS003
+	mutatedT1.DistributedByColumn = "criterion_id"                              // still in UK, changed from patient_id -> DORIS003
 	mutatedT1.ColocateGroup = "other_group"                                     // DORIS003
 	mutatedT1.Columns = append([]DorisColumnDescriptor(nil), t1.Columns[:3]...) // Drop "score" -> DORIS004
 	mutatedT1.Columns = append(mutatedT1.Columns, t1.Columns[4], t1.Columns[5]) // Keep publication_generation & event_month
@@ -1155,5 +1155,155 @@ func TestDorisVsStarRocks_StringAndTextInvertedIndexNaming(t *testing.T) {
 	}
 	if !strings.Contains(srHCL, "  index \"idx_txt_col_bm25\" {\n    columns = [column.txt_col]\n    using = \"GIN\"") {
 		t.Errorf("StarRocks HCL for TEXT column should use GIN BM25 index:\n%s", srHCL)
+	}
+}
+
+func TestBuildAndParseDorisAtlasHCL_AutoPartitionAndTableProps(t *testing.T) {
+	lscTrue := true
+	lscFalse := false
+	tbl := DorisTableDescriptor{
+		TableName:             "model_eval_telemetry",
+		DatabaseScope:         "GLOBAL_TELEMETRY",
+		SyncTier:              "WHOLE_TABLE",
+		DuplicateKeyColumns:   []string{"evaluated_at", "eval_id", "tenant_id", "report_id_hash"},
+		PartitionByColumns:    []string{"evaluated_at"},
+		AutoPartitionTimeUnit: "DAY",
+		DistributionColumns:   []string{"tenant_id", "report_id_hash"},
+		Buckets:               3,
+		StorageVaultName:      "azra_lakehouse_vault",
+		FileCacheTTLSeconds:   604800,
+		GroupCommitIntervalMs: 1000,
+		CompactionPolicy:      "time_series",
+		LightSchemaChange:     &lscTrue,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "evaluated_at", DorisType: "DATETIMEV2(6)", Nullable: false, IsPartitionKey: true},
+			{ColumnName: "eval_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "tenant_id", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "report_id_hash", DorisType: "VARCHAR(64)", Nullable: false},
+			{ColumnName: "latency_ms", DorisType: "BIGINT", Nullable: false, DefaultValue: "0"},
+		},
+	}
+
+	hcl := tbl.BuildDorisAtlasHCL("", 0)
+	for _, want := range []string{
+		"  partition_by_range {\n    auto = true\n    spec = \"date_trunc(`evaluated_at`, 'day')\"\n  }\n",
+		"  distributed_by_hash {\n    columns = [column.tenant_id, column.report_id_hash]\n    buckets = 3\n  }\n",
+		"    group_commit_interval_ms = \"1000\"\n",
+		"    compaction_policy = \"time_series\"\n",
+		"    light_schema_change = \"true\"\n",
+	} {
+		if !strings.Contains(hcl, want) {
+			t.Errorf("Doris HCL missing %q:\n%s", want, hcl)
+		}
+	}
+
+	parsed, err := ParseDorisAtlasHCL(hcl)
+	if err != nil {
+		t.Fatalf("ParseDorisAtlasHCL failed: %v\nHCL:\n%s", err, hcl)
+	}
+	if len(parsed) != 1 {
+		t.Fatalf("expected 1 parsed table, got %d", len(parsed))
+	}
+	p := parsed[0]
+	if p.AutoPartitionTimeUnit != "DAY" ||
+		!reflect.DeepEqual(p.PartitionByColumns, []string{"evaluated_at"}) ||
+		!reflect.DeepEqual(p.DistributionColumns, []string{"tenant_id", "report_id_hash"}) ||
+		p.GroupCommitIntervalMs != 1000 ||
+		p.CompactionPolicy != "time_series" ||
+		p.LightSchemaChange == nil || !*p.LightSchemaChange {
+		t.Fatalf("round-tripped descriptor mismatch: %+v", p)
+	}
+	if reRendered := p.BuildDorisAtlasHCL("", 0); reRendered != hcl {
+		t.Errorf("BuildDorisAtlasHCL not idempotent:\nfirst:\n%s\nsecond:\n%s", hcl, reRendered)
+	}
+	if v := LintDorisTableEvolution(tbl, p); len(v) != 0 {
+		t.Errorf("expected 0 evolution violations on round-trip, got %v", v)
+	}
+
+	// light_schema_change = false round-trips explicitly.
+	tbl.LightSchemaChange = &lscFalse
+	hclFalse := tbl.BuildDorisAtlasHCL("", 0)
+	if !strings.Contains(hclFalse, "    light_schema_change = \"false\"\n") {
+		t.Errorf("expected light_schema_change = \"false\":\n%s", hclFalse)
+	}
+	parsedFalse, err := ParseDorisAtlasHCL(hclFalse)
+	if err != nil || len(parsedFalse) != 1 || parsedFalse[0].LightSchemaChange == nil || *parsedFalse[0].LightSchemaChange {
+		t.Fatalf("expected LightSchemaChange=false after parse, got err=%v, parsed=%+v", err, parsedFalse)
+	}
+
+	// StarRocks HCL keeps multi-column hash distribution but omits Doris-only auto/props.
+	srHCL := tbl.BuildStarRocksAtlasHCL("", 0)
+	if !strings.Contains(srHCL, "columns = [column.tenant_id, column.report_id_hash]") {
+		t.Errorf("StarRocks HCL missing multi-column hash distribution:\n%s", srHCL)
+	}
+	for _, forbidden := range []string{"auto = true", "group_commit_interval_ms", "compaction_policy", "light_schema_change"} {
+		if strings.Contains(srHCL, forbidden) {
+			t.Errorf("StarRocks HCL should not contain Doris-only %q:\n%s", forbidden, srHCL)
+		}
+	}
+
+	// Invalid HCL cases.
+	badCases := []struct {
+		name string
+		hcl  string
+	}{
+		{"auto_missing_spec", `table "t" { schema = schema.telemetry
+  column "dt" { type = datetimev2(6) null = false }
+  partition_by_range { auto = true }
+}`},
+		{"auto_bad_spec", `table "t" { schema = schema.telemetry
+  column "dt" { type = datetimev2(6) null = false }
+  partition_by_range { auto = true
+    spec = "bucket(dt, 4)" }
+}`},
+		{"auto_bad_unit", `table "t" { schema = schema.telemetry
+  column "dt" { type = datetimev2(6) null = false }
+  partition_by_range { auto = true
+    spec = "date_trunc(` + "`dt`" + `, 'century')" }
+}`},
+		{"bad_group_commit_zero", `table "t" { schema = schema.telemetry
+  column "id" { type = varchar(32) null = false }
+  properties = { group_commit_interval_ms = "0" }
+}`},
+		{"bad_compaction_policy", `table "t" { schema = schema.telemetry
+  column "id" { type = varchar(32) null = false }
+  properties = { compaction_policy = "cumulative" }
+}`},
+		{"bad_light_schema_change", `table "t" { schema = schema.telemetry
+  column "id" { type = varchar(32) null = false }
+  properties = { light_schema_change = "maybe" }
+}`},
+	}
+	for _, bc := range badCases {
+		if _, err := ParseDorisAtlasHCL(bc.hcl); err == nil {
+			t.Errorf("%s: expected ParseDorisAtlasHCL error", bc.name)
+		}
+	}
+
+	// Reject nullable AUTO PARTITION BY RANGE column in HCL parser.
+	nullableAutoHCL := `table "t" {
+  schema = schema.telemetry
+  column "evaluated_at" {
+    type = datetimev2(6)
+    null = true
+  }
+  column "id" {
+    type = varchar(32)
+    null = false
+  }
+  duplicate_key {
+    columns = [column.evaluated_at, column.id]
+  }
+  distributed_by_hash {
+    columns = [column.id]
+    buckets = 3
+  }
+  partition_by_range {
+    auto = true
+    spec = "date_trunc(` + "`evaluated_at`" + `, 'day')"
+  }
+}`
+	if _, err := ParseDorisAtlasHCL(nullableAutoHCL); err == nil {
+		t.Errorf("expected ParseDorisAtlasHCL error for nullable AUTO PARTITION BY RANGE column")
 	}
 }

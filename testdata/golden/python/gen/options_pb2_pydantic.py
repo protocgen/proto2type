@@ -175,6 +175,11 @@ metadata on a message. Wire-compatible with legacy table metadata extension 5020
     domain: str = Field(default='', description='Business or clinical domain for data catalog discovery (e.g. \"clinical\", \"eligibility\", \"terminology\"). Decoded from field 32 on TableOptions (ext 1307) and field 30 on legacy TableMeta (ext 50201).')
     tags: list[str] = Field(default_factory=list, description='Catalog governance tags attached to this table (e.g. \"phi:direct\", \"compliance:hipaa\"). Decoded from field 33 on TableOptions (ext 1307) and field 31 on legacy TableMeta (ext 50201).')
     semantic_relations: list[str] = Field(default_factory=list, description='Logical table-level semantic relation specs (e.g. \"patient_id -> patients.patient_id [N:1] [entity=patient]\"). Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).')
+    distributed_by_columns: list[str] = Field(default_factory=list, description='Multi-column hash distribution columns for Doris / StarRocks (e.g. [\"tenant_id\", \"report_id_hash\"]).')
+    auto_partition_time_unit: str = Field(default='', description="Doris 4.x AUTO PARTITION time unit (\"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\"). Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, \'<lower_unit>\')) () Mutually exclusive with dynamic_partition_time_unit.")
+    group_commit_interval_ms: int = Field(default=0, description='Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default \"200\").')
+    compaction_policy: str = Field(default='', description='Doris compaction policy (\"time_series\" for DUPLICATE KEY only, or \"size_based\").')
+    light_schema_change: bool | None = Field(default=None, description='Optional Doris light_schema_change table property.')
 
 
 def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: list[str]) -> None:
@@ -249,6 +254,16 @@ def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: 
             dst.tags = copy.deepcopy(src.tags)
         elif path == "semantic_relations":
             dst.semantic_relations = copy.deepcopy(src.semantic_relations)
+        elif path == "distributed_by_columns":
+            dst.distributed_by_columns = copy.deepcopy(src.distributed_by_columns)
+        elif path == "auto_partition_time_unit":
+            dst.auto_partition_time_unit = src.auto_partition_time_unit
+        elif path == "group_commit_interval_ms":
+            dst.group_commit_interval_ms = src.group_commit_interval_ms
+        elif path == "compaction_policy":
+            dst.compaction_policy = src.compaction_policy
+        elif path == "light_schema_change":
+            dst.light_schema_change = src.light_schema_change
 
 class MessageOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
