@@ -2510,6 +2510,22 @@ func TestDorisAutoPartitionAndTableProps_Native1307AndWire50201(t *testing.T) {
 			d.DistributionColumns = []string{"tenant_id", "payload"}
 		}},
 		{"unknown_dist_col", func(d *DorisTableDescriptor) { d.DistributionColumns = []string{"tenant_id", "missing"} }},
+		{"uk_non_key_dist_col", func(d *DorisTableDescriptor) {
+			d.DuplicateKeyColumns = nil
+			d.CompactionPolicy = ""
+			d.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+			d.DistributionColumns = []string{"eval_id", "tenant_id"}
+		}},
+		{"uk_non_key_single_dist_col", func(d *DorisTableDescriptor) {
+			d.DuplicateKeyColumns = nil
+			d.CompactionPolicy = ""
+			d.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+			d.DistributionColumns = nil
+			d.DistributedByColumn = "tenant_id"
+		}},
+		{"auto_nullable_part_col", func(d *DorisTableDescriptor) {
+			d.Columns[0].Nullable = true
+		}},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
@@ -2523,6 +2539,24 @@ func TestDorisAutoPartitionAndTableProps_Native1307AndWire50201(t *testing.T) {
 				t.Errorf("%s: expected empty Doris HCL, got:\n%s", tc.name, got)
 			}
 		})
+	}
+
+	// DUPLICATE KEY tables may still distribute by non-key value columns.
+	dkValueDist := tblIR.Descriptor
+	dkValueDist.DuplicateKeyColumns = []string{"evaluated_at", "eval_id"}
+	dkValueDist.DistributionColumns = []string{"model_id"}
+	if got := dkValueDist.BuildDorisCreateTableSQL("", 0); !strings.Contains(got, "DISTRIBUTED BY HASH(model_id) BUCKETS 3") {
+		t.Errorf("expected DUPLICATE KEY table with value distribution column to succeed, got:\n%s", got)
+	}
+
+	// buildDorisTableIR rejects UNIQUE KEY tables distributed by a non-key column.
+	ukBadDistMeta := *nativeMeta
+	ukBadDistMeta.DuplicateKeyColumns = nil
+	ukBadDistMeta.CompactionPolicy = ""
+	ukBadDistMeta.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+	ukBadDistMeta.DistributedByColumns = []string{"eval_id", "tenant_id"}
+	if _, err := buildDorisTableIR(file.Messages[0], &ukBadDistMeta, &Options{}); err == nil {
+		t.Errorf("expected buildDorisTableIR to reject non-UK distribution column on UNIQUE KEY table")
 	}
 
 	// Verify plugin-vs-runtime parity for generated Go code.

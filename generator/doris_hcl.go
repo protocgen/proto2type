@@ -289,8 +289,15 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 
 	seqCol := strings.TrimSpace(t.SequenceCol)
@@ -663,8 +670,15 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 
 	seqCol := strings.TrimSpace(t.SequenceCol)
@@ -1369,6 +1383,11 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 		cols = append(cols, c)
 	}
 	desc.Columns = cols
+	if strings.TrimSpace(desc.AutoPartitionTimeUnit) != "" && len(desc.PartitionByColumns) == 1 {
+		if pc, ok := colMap[desc.PartitionByColumns[0]]; ok && pc.Nullable {
+			return desc, fmt.Errorf("AUTO PARTITION BY RANGE column %q must be NOT NULL (null = false)", desc.PartitionByColumns[0])
+		}
+	}
 
 	if desc.SyncTier == "" {
 		switch {
@@ -2204,8 +2223,15 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
 	g.P("\tautoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.AutoPartitionTimeUnit))")
-	g.P("\tif autoUnit != \"\" && (dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
-	g.P("\t\treturn \"\"")
+	g.P("\tif autoUnit != \"\" {")
+	g.P("\t\tif dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {")
+	g.P("\t\t\treturn \"\"")
+	g.P("\t\t}")
+	g.P("\t\tfor _, c := range orderedCols {")
+	g.P("\t\t\tif c.ColumnName == partCols[0] && c.Nullable {")
+	g.P("\t\t\t\treturn \"\"")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tseqCol := ", stringsTrimSpace, "(t.SequenceCol)")
 	g.P("\tif seqCol == \"\" {")
@@ -2557,8 +2583,15 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
 	g.P("\tautoUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.AutoPartitionTimeUnit))")
-	g.P("\tif autoUnit != \"\" && (dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {")
-	g.P("\t\treturn \"\"")
+	g.P("\tif autoUnit != \"\" {")
+	g.P("\t\tif dynUnit != \"\" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {")
+	g.P("\t\t\treturn \"\"")
+	g.P("\t\t}")
+	g.P("\t\tfor _, c := range orderedCols {")
+	g.P("\t\t\tif c.ColumnName == partCols[0] && c.Nullable {")
+	g.P("\t\t\t\treturn \"\"")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tseqCol := ", stringsTrimSpace, "(t.SequenceCol)")
 	g.P("\tif seqCol == \"\" {")
@@ -3268,6 +3301,11 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tcols = append(cols, c)")
 	g.P("\t}")
 	g.P("\tdesc.Columns = cols")
+	g.P("\tif ", stringsTrimSpace, "(desc.AutoPartitionTimeUnit) != \"\" && len(desc.PartitionByColumns) == 1 {")
+	g.P("\t\tif pc, ok := colMap[desc.PartitionByColumns[0]]; ok && pc.Nullable {")
+	g.P("\t\t\treturn desc, ", fmtErrorf, "(\"AUTO PARTITION BY RANGE column %q must be NOT NULL (null = false)\", desc.PartitionByColumns[0])")
+	g.P("\t\t}")
+	g.P("\t}")
 	g.P("\tif desc.SyncTier == \"\" {")
 	g.P("\t\tswitch {")
 	g.P("\t\tcase len(desc.PartitionByColumns) == 1 && desc.PartitionByColumns[0] == \"event_month\":")

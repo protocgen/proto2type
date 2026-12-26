@@ -304,9 +304,9 @@ func TestParseDorisAtlasHCL_RoundTripAndEvolutionLinting(t *testing.T) {
 
 	// Mutate HCL to trigger DORIS001..006 and verify LintDorisEvolution catches every rule!
 	mutatedT1 := t1
-	mutatedT1.UniqueKeyColumns = []string{"patient_id"}                         // DORIS001
+	mutatedT1.UniqueKeyColumns = []string{"patient_id", "criterion_id"}         // dropped event_month -> DORIS001
 	mutatedT1.SequenceCol = "other_seq"                                         // DORIS002
-	mutatedT1.DistributedByColumn = "criterion_id"                              // DORIS003
+	mutatedT1.DistributedByColumn = "criterion_id"                              // still in UK, changed from patient_id -> DORIS003
 	mutatedT1.ColocateGroup = "other_group"                                     // DORIS003
 	mutatedT1.Columns = append([]DorisColumnDescriptor(nil), t1.Columns[:3]...) // Drop "score" -> DORIS004
 	mutatedT1.Columns = append(mutatedT1.Columns, t1.Columns[4], t1.Columns[5]) // Keep publication_generation & event_month
@@ -1278,5 +1278,32 @@ func TestBuildAndParseDorisAtlasHCL_AutoPartitionAndTableProps(t *testing.T) {
 		if _, err := ParseDorisAtlasHCL(bc.hcl); err == nil {
 			t.Errorf("%s: expected ParseDorisAtlasHCL error", bc.name)
 		}
+	}
+
+	// Reject nullable AUTO PARTITION BY RANGE column in HCL parser.
+	nullableAutoHCL := `table "t" {
+  schema = schema.telemetry
+  column "evaluated_at" {
+    type = datetimev2(6)
+    null = true
+  }
+  column "id" {
+    type = varchar(32)
+    null = false
+  }
+  duplicate_key {
+    columns = [column.evaluated_at, column.id]
+  }
+  distributed_by_hash {
+    columns = [column.id]
+    buckets = 3
+  }
+  partition_by_range {
+    auto = true
+    spec = "date_trunc(` + "`evaluated_at`" + `, 'day')"
+  }
+}`
+	if _, err := ParseDorisAtlasHCL(nullableAutoHCL); err == nil {
+		t.Errorf("expected ParseDorisAtlasHCL error for nullable AUTO PARTITION BY RANGE column")
 	}
 }

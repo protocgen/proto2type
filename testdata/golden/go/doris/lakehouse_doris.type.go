@@ -1216,6 +1216,41 @@ func validateDorisDescriptor(t DorisTableDescriptor) bool {
 			}
 		}
 	}
+	var ukCols []string
+	if len(t.UniqueKeyColumns) > 0 {
+		ukCols = dedupDorisColumnList(t.UniqueKeyColumns)
+	} else {
+		for _, c := range t.Columns {
+			if c.IsUniqueKey {
+				ukCols = append(ukCols, c.ColumnName)
+			}
+		}
+		ukCols = dedupDorisColumnList(ukCols)
+	}
+	if len(ukCols) > 0 {
+		ukSet := make(map[string]bool, len(ukCols))
+		for _, uk := range ukCols {
+			ukSet[uk] = true
+		}
+		if t.DistributedByColumn != "" && !ukSet[t.DistributedByColumn] {
+			return false
+		}
+		for _, dc := range t.DistributionColumns {
+			if !ukSet[dc] {
+				return false
+			}
+		}
+	}
+	if strings.TrimSpace(t.AutoPartitionTimeUnit) != "" {
+		partCols := effectiveDorisPhysicalPartitionCols(t)
+		if len(partCols) == 1 {
+			for _, c := range t.Columns {
+				if c.ColumnName == partCols[0] && c.Nullable {
+					return false
+				}
+			}
+		}
+	}
 	return true
 }
 
@@ -1776,8 +1811,15 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -2096,8 +2138,15 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 	var b strings.Builder
 	b.WriteString("CREATE TABLE IF NOT EXISTS ")
@@ -2505,8 +2554,15 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 	seqCol := strings.TrimSpace(t.SequenceCol)
 	if seqCol == "" {
@@ -2857,8 +2913,15 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 	seqCol := strings.TrimSpace(t.SequenceCol)
 	if seqCol == "" {
@@ -3556,6 +3619,11 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 		cols = append(cols, c)
 	}
 	desc.Columns = cols
+	if strings.TrimSpace(desc.AutoPartitionTimeUnit) != "" && len(desc.PartitionByColumns) == 1 {
+		if pc, ok := colMap[desc.PartitionByColumns[0]]; ok && pc.Nullable {
+			return desc, fmt.Errorf("AUTO PARTITION BY RANGE column %q must be NOT NULL (null = false)", desc.PartitionByColumns[0])
+		}
+	}
 	if desc.SyncTier == "" {
 		switch {
 		case len(desc.PartitionByColumns) == 1 && desc.PartitionByColumns[0] == "event_month":
@@ -4034,6 +4102,17 @@ func (t DorisTableDescriptor) LintEvolution(after DorisTableDescriptor) []DorisE
 // before to after and returns all detected violations in deterministic rule order
 // (DORIS001 through DORIS006).
 func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutionViolation {
+	return lintDorisTableEvolutionWithOptions(before, after, true)
+}
+
+func effectiveDorisLightSchemaChange(t DorisTableDescriptor) bool {
+	if t.LightSchemaChange != nil {
+		return *t.LightSchemaChange
+	}
+	return true
+}
+
+func lintDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, includeDorisOnlyProps bool) []DorisEvolutionViolation {
 	tableName := strings.TrimSpace(after.TableName)
 	if tableName == "" {
 		tableName = strings.TrimSpace(before.TableName)
@@ -4098,37 +4177,39 @@ func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutio
 				Message:   fmt.Sprintf("colocate_with group cannot be mutated on existing table (before=%q, after=%q)", beforeColocate, afterColocate),
 			})
 		}
-		beforeAutoUnit := strings.ToUpper(strings.TrimSpace(before.AutoPartitionTimeUnit))
-		afterAutoUnit := strings.ToUpper(strings.TrimSpace(after.AutoPartitionTimeUnit))
-		if beforeAutoUnit != afterAutoUnit {
-			violations = append(violations, DorisEvolutionViolation{
-				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
-				TableName: tableName,
-				Message:   fmt.Sprintf("auto_partition_time_unit cannot be mutated on existing table (before=%q, after=%q)", beforeAutoUnit, afterAutoUnit),
-			})
-		}
-		beforeCP := strings.ToLower(strings.TrimSpace(before.CompactionPolicy))
-		afterCP := strings.ToLower(strings.TrimSpace(after.CompactionPolicy))
-		if beforeCP != afterCP {
-			violations = append(violations, DorisEvolutionViolation{
-				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
-				TableName: tableName,
-				Message:   fmt.Sprintf("compaction_policy cannot be mutated on existing table (before=%q, after=%q)", beforeCP, afterCP),
-			})
-		}
-		if afterCP == "time_series" && len(afterUKs) > 0 {
-			violations = append(violations, DorisEvolutionViolation{
-				Rule:      DORIS001_IMMUTABLE_KEY,
-				TableName: tableName,
-				Message:   "compaction_policy \"time_series\" is only supported on DUPLICATE KEY tables and cannot be used with UNIQUE KEY",
-			})
-		}
-		if before.LightSchemaChange != nil && *before.LightSchemaChange && after.LightSchemaChange != nil && !*after.LightSchemaChange {
-			violations = append(violations, DorisEvolutionViolation{
-				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
-				TableName: tableName,
-				Message:   "light_schema_change cannot be disabled on an existing table",
-			})
+		if includeDorisOnlyProps {
+			beforeAutoUnit := strings.ToUpper(strings.TrimSpace(before.AutoPartitionTimeUnit))
+			afterAutoUnit := strings.ToUpper(strings.TrimSpace(after.AutoPartitionTimeUnit))
+			if beforeAutoUnit != afterAutoUnit {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tableName,
+					Message:   fmt.Sprintf("auto_partition_time_unit cannot be mutated on existing table (before=%q, after=%q)", beforeAutoUnit, afterAutoUnit),
+				})
+			}
+			beforeCP := strings.ToLower(strings.TrimSpace(before.CompactionPolicy))
+			afterCP := strings.ToLower(strings.TrimSpace(after.CompactionPolicy))
+			if beforeCP != afterCP {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tableName,
+					Message:   fmt.Sprintf("compaction_policy cannot be mutated on existing table (before=%q, after=%q)", beforeCP, afterCP),
+				})
+			}
+			if afterCP == "time_series" && len(afterUKs) > 0 {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS001_IMMUTABLE_KEY,
+					TableName: tableName,
+					Message:   "compaction_policy \"time_series\" is only supported on DUPLICATE KEY tables and cannot be used with UNIQUE KEY",
+				})
+			}
+			if effectiveDorisLightSchemaChange(before) && !effectiveDorisLightSchemaChange(after) {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tableName,
+					Message:   "light_schema_change cannot be disabled on an existing table",
+				})
+			}
 		}
 	}
 	beforeColByName := make(map[string]DorisColumnDescriptor, len(before.Columns))
@@ -4211,7 +4292,11 @@ func LintDorisTableEvolution(before, after DorisTableDescriptor) []DorisEvolutio
 // ValidateDorisTableEvolution returns an error joining all violations if evolving
 // before into after violates any Doris schema evolution rule, or nil if safe.
 func ValidateDorisTableEvolution(before, after DorisTableDescriptor) error {
-	violations := LintDorisTableEvolution(before, after)
+	return validateDorisTableEvolutionWithOptions(before, after, true)
+}
+
+func validateDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, includeDorisOnlyProps bool) error {
+	violations := lintDorisTableEvolutionWithOptions(before, after, includeDorisOnlyProps)
 	if len(violations) == 0 {
 		return nil
 	}
@@ -4299,6 +4384,10 @@ func matchBeforeDorisTable(
 // table identity: DatabaseScope, IcebergCatalog, and TableName) are validated in
 // deterministic order.
 func LintDorisSchemaEvolution(before, after []DorisTableDescriptor) []DorisEvolutionViolation {
+	return lintDorisSchemaEvolutionWithOptions(before, after, true)
+}
+
+func lintDorisSchemaEvolutionWithOptions(before, after []DorisTableDescriptor, includeDorisOnlyProps bool) []DorisEvolutionViolation {
 	beforeByKey := make(map[string]DorisTableDescriptor, len(before))
 	beforeByScope := make(map[string]DorisTableDescriptor, len(before))
 	beforeScopeCount := make(map[string]int, len(before))
@@ -4326,7 +4415,7 @@ func LintDorisSchemaEvolution(before, after []DorisTableDescriptor) []DorisEvolu
 		}
 		seen[key] = true
 		if beforeTbl, _, ok := matchBeforeDorisTable(afterTbl, beforeByKey, beforeByScope, beforeScopeCount, afterScopeCount); ok {
-			violations = append(violations, LintDorisTableEvolution(beforeTbl, afterTbl)...)
+			violations = append(violations, lintDorisTableEvolutionWithOptions(beforeTbl, afterTbl, includeDorisOnlyProps)...)
 			continue
 		}
 		tblName := strings.TrimSpace(afterTbl.TableName)
@@ -4351,7 +4440,11 @@ func LintDorisSchemaEvolution(before, after []DorisTableDescriptor) []DorisEvolu
 // ValidateDorisSchemaEvolution returns an error joining all violations across
 // the schema evolution from before to after, or nil if safe.
 func ValidateDorisSchemaEvolution(before, after []DorisTableDescriptor) error {
-	violations := LintDorisSchemaEvolution(before, after)
+	return validateDorisSchemaEvolutionWithOptions(before, after, true)
+}
+
+func validateDorisSchemaEvolutionWithOptions(before, after []DorisTableDescriptor, includeDorisOnlyProps bool) error {
+	violations := lintDorisSchemaEvolutionWithOptions(before, after, includeDorisOnlyProps)
 	if len(violations) == 0 {
 		return nil
 	}
@@ -4461,7 +4554,11 @@ func BuildDorisAlterTableSQL(before, after DorisTableDescriptor, tenantSlug stri
 	if dynStmt != "" {
 		stmts = append(stmts, dynStmt)
 	}
-	if propStmt := buildDorisMutablePropertiesAlterSQL(before, after, fullTableName); propStmt != "" {
+	propStmt, err := buildDorisMutablePropertiesAlterSQL(before, after, fullTableName)
+	if err != nil {
+		return nil, err
+	}
+	if propStmt != "" {
 		stmts = append(stmts, propStmt)
 	}
 	// 4. Table-level comment update (MODIFY COMMENT).
@@ -4487,7 +4584,7 @@ func BuildStarRocksAlterTableSQL(before, after DorisTableDescriptor, tenantSlug 
 	if !ok {
 		return nil, fmt.Errorf("invalid tenantSlug %q in BuildStarRocksAlterTableSQL", tenantSlug)
 	}
-	if err := ValidateDorisTableEvolution(before, after); err != nil {
+	if err := validateDorisTableEvolutionWithOptions(before, after, false); err != nil {
 		return nil, err
 	}
 	beforeHasSR := hasDorisTargetTable(before)
@@ -4651,20 +4748,23 @@ func effectiveDorisGroupCommitIntervalMs(t DorisTableDescriptor) int32 {
 	}
 	return 0
 }
-func buildDorisMutablePropertiesAlterSQL(before, after DorisTableDescriptor, fullTableName string) string {
+func buildDorisMutablePropertiesAlterSQL(before, after DorisTableDescriptor, fullTableName string) (string, error) {
 	var props []string
 	beforeGC := effectiveDorisGroupCommitIntervalMs(before)
 	afterGC := effectiveDorisGroupCommitIntervalMs(after)
+	if beforeGC > 0 && afterGC == 0 {
+		return "", fmt.Errorf("cannot reset group_commit_interval_ms from %d to cluster default (0) on table %q; specify an explicit positive value or reconcile in live Doris", beforeGC, after.TableName)
+	}
 	if beforeGC != afterGC && afterGC > 0 {
 		props = append(props, fmt.Sprintf(`"group_commit_interval_ms" = "%d"`, afterGC))
 	}
-	if before.LightSchemaChange != nil && !*before.LightSchemaChange && after.LightSchemaChange != nil && *after.LightSchemaChange {
+	if !effectiveDorisLightSchemaChange(before) && effectiveDorisLightSchemaChange(after) {
 		props = append(props, `"light_schema_change" = "true"`)
 	}
 	if len(props) == 0 {
-		return ""
+		return "", nil
 	}
-	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", "))
+	return fmt.Sprintf("ALTER TABLE %s SET (%s);", fullTableName, strings.Join(props, ", ")), nil
 }
 
 // BuildIcebergAlterTableSQL validates evolving before into after and returns the ordered
@@ -4899,7 +4999,7 @@ func BuildStarRocksSchemaMigrationSQL(before, after []DorisTableDescriptor, tena
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateDorisSchemaEvolution(before, after); err != nil {
+	if err := validateDorisSchemaEvolutionWithOptions(before, after, false); err != nil {
 		return nil, err
 	}
 	if err := rejectDuplicateDorisTargetScope(after, "StarRocks", "BuildStarRocksSchemaMigrationSQL"); err != nil {

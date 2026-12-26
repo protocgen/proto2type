@@ -750,6 +750,41 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 			}
 		}
 	}
+	var ukCols []string
+	if len(t.UniqueKeyColumns) > 0 {
+		ukCols = dedupDorisColumnList(t.UniqueKeyColumns)
+	} else {
+		for _, c := range t.Columns {
+			if c.IsUniqueKey {
+				ukCols = append(ukCols, c.ColumnName)
+			}
+		}
+		ukCols = dedupDorisColumnList(ukCols)
+	}
+	if len(ukCols) > 0 {
+		ukSet := make(map[string]bool, len(ukCols))
+		for _, uk := range ukCols {
+			ukSet[uk] = true
+		}
+		if t.DistributedByColumn != "" && !ukSet[t.DistributedByColumn] {
+			return false
+		}
+		for _, dc := range t.DistributionColumns {
+			if !ukSet[dc] {
+				return false
+			}
+		}
+	}
+	if strings.TrimSpace(t.AutoPartitionTimeUnit) != "" {
+		partCols := effectiveDorisPhysicalPartitionCols(t)
+		if len(partCols) == 1 {
+			for _, c := range t.Columns {
+				if c.ColumnName == partCols[0] && c.Nullable {
+					return false
+				}
+			}
+		}
+	}
 	return true
 }
 
@@ -1044,8 +1079,15 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 
 	var b strings.Builder
@@ -1392,8 +1434,15 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		return ""
 	}
 	autoUnit := strings.ToUpper(strings.TrimSpace(t.AutoPartitionTimeUnit))
-	if autoUnit != "" && (dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]])) {
-		return ""
+	if autoUnit != "" {
+		if dynUnit != "" || len(partCols) != 1 || !isDorisDynamicPartitionColumnType(colTypes[partCols[0]]) {
+			return ""
+		}
+		for _, c := range orderedCols {
+			if c.ColumnName == partCols[0] && c.Nullable {
+				return ""
+			}
+		}
 	}
 
 	var b strings.Builder
