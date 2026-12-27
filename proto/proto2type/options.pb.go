@@ -306,6 +306,18 @@ type TableOptions struct {
 	// Logical table-level semantic relation specs (e.g. "patient_id -> patients.patient_id [N:1] [entity=patient]").
 	// Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).
 	SemanticRelations []string `protobuf:"bytes,34,rep,name=semantic_relations,json=semanticRelations,proto3" json:"semantic_relations,omitempty"`
+	// Multi-column hash distribution columns for Doris / StarRocks (e.g. ["tenant_id", "report_id_hash"]).
+	DistributedByColumns []string `protobuf:"bytes,35,rep,name=distributed_by_columns,json=distributedByColumns,proto3" json:"distributed_by_columns,omitempty"`
+	// Doris 4.x AUTO PARTITION time unit ("HOUR", "DAY", "WEEK", "MONTH", "YEAR").
+	// Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, '<lower_unit>')) ()
+	// Mutually exclusive with dynamic_partition_time_unit.
+	AutoPartitionTimeUnit string `protobuf:"bytes,36,opt,name=auto_partition_time_unit,json=autoPartitionTimeUnit,proto3" json:"auto_partition_time_unit,omitempty"`
+	// Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "200").
+	GroupCommitIntervalMs int32 `protobuf:"varint,37,opt,name=group_commit_interval_ms,json=groupCommitIntervalMs,proto3" json:"group_commit_interval_ms,omitempty"`
+	// Doris compaction policy ("time_series" for DUPLICATE KEY only, or "size_based").
+	CompactionPolicy string `protobuf:"bytes,38,opt,name=compaction_policy,json=compactionPolicy,proto3" json:"compaction_policy,omitempty"`
+	// Optional Doris light_schema_change table property.
+	LightSchemaChange *bool `protobuf:"varint,39,opt,name=light_schema_change,json=lightSchemaChange,proto3,oneof" json:"light_schema_change,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -576,6 +588,41 @@ func (x *TableOptions) GetSemanticRelations() []string {
 		return x.SemanticRelations
 	}
 	return nil
+}
+
+func (x *TableOptions) GetDistributedByColumns() []string {
+	if x != nil {
+		return x.DistributedByColumns
+	}
+	return nil
+}
+
+func (x *TableOptions) GetAutoPartitionTimeUnit() string {
+	if x != nil {
+		return x.AutoPartitionTimeUnit
+	}
+	return ""
+}
+
+func (x *TableOptions) GetGroupCommitIntervalMs() int32 {
+	if x != nil {
+		return x.GroupCommitIntervalMs
+	}
+	return 0
+}
+
+func (x *TableOptions) GetCompactionPolicy() string {
+	if x != nil {
+		return x.CompactionPolicy
+	}
+	return ""
+}
+
+func (x *TableOptions) GetLightSchemaChange() bool {
+	if x != nil && x.LightSchemaChange != nil {
+		return *x.LightSchemaChange
+	}
+	return false
 }
 
 // IndexDef defines a single or composite relational index on a table.
@@ -1542,7 +1589,7 @@ const file_proto2type_options_proto_rawDesc = "" +
 	"proto2type\x1a google/protobuf/descriptor.proto\"T\n" +
 	"\x0eMessageOptions\x12\x12\n" +
 	"\x04skip\x18\x01 \x01(\bR\x04skip\x12.\n" +
-	"\x05table\x18\x02 \x01(\v2\x18.proto2type.TableOptionsR\x05table\"\xae\f\n" +
+	"\x05table\x18\x02 \x01(\v2\x18.proto2type.TableOptionsR\x05table\"\xd0\x0e\n" +
 	"\fTableOptions\x12\x1d\n" +
 	"\n" +
 	"table_name\x18\x01 \x01(\tR\ttableName\x12%\n" +
@@ -1579,9 +1626,15 @@ const file_proto2type_options_proto_rawDesc = "" +
 	"\x18dynamic_partition_prefix\x18\x1f \x01(\tR\x16dynamicPartitionPrefix\x12\x16\n" +
 	"\x06domain\x18  \x01(\tR\x06domain\x12\x12\n" +
 	"\x04tags\x18! \x03(\tR\x04tags\x12-\n" +
-	"\x12semantic_relations\x18\" \x03(\tR\x11semanticRelationsB\x17\n" +
+	"\x12semantic_relations\x18\" \x03(\tR\x11semanticRelations\x124\n" +
+	"\x16distributed_by_columns\x18# \x03(\tR\x14distributedByColumns\x127\n" +
+	"\x18auto_partition_time_unit\x18$ \x01(\tR\x15autoPartitionTimeUnit\x127\n" +
+	"\x18group_commit_interval_ms\x18% \x01(\x05R\x15groupCommitIntervalMs\x12+\n" +
+	"\x11compaction_policy\x18& \x01(\tR\x10compactionPolicy\x123\n" +
+	"\x13light_schema_change\x18' \x01(\bH\x02R\x11lightSchemaChange\x88\x01\x01B\x17\n" +
 	"\x15_singleton_check_nameB\x17\n" +
-	"\x15_singleton_check_expr\"\xc8\x02\n" +
+	"\x15_singleton_check_exprB\x16\n" +
+	"\x14_light_schema_change\"\xc8\x02\n" +
 	"\bIndexDef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\acolumns\x18\x02 \x03(\tR\acolumns\x12\x16\n" +

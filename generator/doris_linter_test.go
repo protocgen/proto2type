@@ -996,3 +996,146 @@ func TestBuildDorisAlterTableSQL_DynamicPartitionChanges(t *testing.T) {
 		t.Fatalf("Doris reserved DB ALTER mismatch: got (%v, %v), want %v", stmts, err, wantOrder)
 	}
 }
+
+func TestDorisLinter_AutoPartitionAndTableProps(t *testing.T) {
+	lscTrue := true
+	lscFalse := false
+	base := DorisTableDescriptor{
+		TableName:             "model_eval_telemetry",
+		DatabaseScope:         "GLOBAL_TELEMETRY",
+		SyncTier:              "WHOLE_TABLE",
+		DuplicateKeyColumns:   []string{"evaluated_at", "eval_id"},
+		PartitionByColumns:    []string{"evaluated_at"},
+		AutoPartitionTimeUnit: "DAY",
+		DistributionColumns:   []string{"eval_id"},
+		GroupCommitIntervalMs: 500,
+		CompactionPolicy:      "time_series",
+		LightSchemaChange:     &lscTrue,
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "evaluated_at", DorisType: "DATETIMEV2(6)", Nullable: false, IsPartitionKey: true},
+			{ColumnName: "eval_id", DorisType: "VARCHAR(64)", Nullable: false},
+		},
+	}
+
+	// Mutating AutoPartitionTimeUnit triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	mutAuto := base
+	mutAuto.AutoPartitionTimeUnit = "MONTH"
+	vs := LintDorisTableEvolution(base, mutAuto)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for AutoPartitionTimeUnit change, got %v", vs)
+	}
+	if _, err := base.BuildDorisAlterTableSQL(mutAuto, ""); err == nil {
+		t.Errorf("expected BuildDorisAlterTableSQL error on AutoPartitionTimeUnit change")
+	}
+
+	// Mutating CompactionPolicy triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	mutCP := base
+	mutCP.CompactionPolicy = "size_based"
+	vs = LintDorisTableEvolution(base, mutCP)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for CompactionPolicy change, got %v", vs)
+	}
+
+	// time_series on UNIQUE KEY triggers DORIS001_IMMUTABLE_KEY.
+	ukAfter := base
+	ukAfter.DuplicateKeyColumns = nil
+	ukAfter.UniqueKeyColumns = []string{"evaluated_at", "eval_id"}
+	vs = LintDorisTableEvolution(base, ukAfter)
+	foundKey := false
+	for _, v := range vs {
+		if v.Rule == DORIS001_IMMUTABLE_KEY && strings.Contains(v.Message, "time_series") {
+			foundKey = true
+		}
+	}
+	if !foundKey {
+		t.Fatalf("expected DORIS001_IMMUTABLE_KEY mentioning time_series, got %v", vs)
+	}
+
+	// Disabling LightSchemaChange (true -> false) triggers DORIS003_IMMUTABLE_DISTRIBUTION.
+	lscDown := base
+	lscDown.LightSchemaChange = &lscFalse
+	vs = LintDorisTableEvolution(base, lscDown)
+	if len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION for disabling light_schema_change, got %v", vs)
+	}
+
+	// Enabling LightSchemaChange (false -> true) and updating GroupCommitIntervalMs emit online ALTER SET.
+	beforeMutable := base
+	beforeMutable.LightSchemaChange = &lscFalse
+	afterMutable := base
+	afterMutable.GroupCommitIntervalMs = 2000
+	afterMutable.LightSchemaChange = &lscTrue
+	stmts, err := beforeMutable.BuildDorisAlterTableSQL(afterMutable, "")
+	if err != nil {
+		t.Fatalf("unexpected error for online property ALTER: %v", err)
+	}
+	want := []string{`ALTER TABLE internal.telemetry.model_eval_telemetry SET ("group_commit_interval_ms" = "2000", "light_schema_change" = "true");`}
+	if !reflect.DeepEqual(stmts, want) {
+		t.Fatalf("ALTER SET mismatch:\ngot:  %v\nwant: %v", stmts, want)
+	}
+
+	// TENANT scope default (0 == effective 200) emits no ALTER statement.
+	tenantDefault := DorisTableDescriptor{
+		TableName:        "events",
+		DatabaseScope:    "TENANT",
+		SyncTier:         "WHOLE_TABLE",
+		UniqueKeyColumns: []string{"id"},
+		Columns: []DorisColumnDescriptor{
+			{ColumnName: "id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
+		},
+	}
+	tenantExplicit200 := tenantDefault
+	tenantExplicit200.GroupCommitIntervalMs = 200
+	if stmts, err := tenantDefault.BuildDorisAlterTableSQL(tenantExplicit200, "acme"); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected no ALTER when TENANT default 0 matches explicit 200, got (%v, %v)", stmts, err)
+	}
+	// TENANT scope resetting explicit 1000 -> 0 restores default 200.
+	tenant1000 := tenantDefault
+	tenant1000.GroupCommitIntervalMs = 1000
+	if stmts, err := tenant1000.BuildDorisAlterTableSQL(tenantDefault, "acme"); err != nil || !reflect.DeepEqual(stmts, []string{`ALTER TABLE internal.tenant_acme.events SET ("group_commit_interval_ms" = "200");`}) {
+		t.Fatalf("expected TENANT reset 1000 -> 0 to emit 200, got (%v, %v)", stmts, err)
+	}
+
+	// Non-tenant resetting explicit positive group_commit_interval_ms -> 0 returns explicit error.
+	gcUnset := base
+	gcUnset.GroupCommitIntervalMs = 0
+	if _, err := base.BuildDorisAlterTableSQL(gcUnset, ""); err == nil || !strings.Contains(err.Error(), "group_commit_interval_ms") {
+		t.Fatalf("expected explicit error resetting non-tenant group_commit_interval_ms to 0, got %v", err)
+	}
+
+	// Effective light_schema_change comparisons (nil defaults to true).
+	lscNilToTrue := base
+	lscNilToTrue.LightSchemaChange = nil
+	if vs := LintDorisTableEvolution(lscNilToTrue, base); len(vs) != 0 {
+		t.Errorf("expected no violation for nil -> true light_schema_change, got %v", vs)
+	}
+	if vs := LintDorisTableEvolution(base, lscNilToTrue); len(vs) != 0 {
+		t.Errorf("expected no violation for true -> nil light_schema_change, got %v", vs)
+	}
+	lscNilToFalse := base
+	lscNilToFalse.LightSchemaChange = &lscFalse
+	if vs := LintDorisTableEvolution(lscNilToTrue, lscNilToFalse); len(vs) != 1 || vs[0].Rule != DORIS003_IMMUTABLE_DISTRIBUTION {
+		t.Errorf("expected DORIS003_IMMUTABLE_DISTRIBUTION for nil -> false light_schema_change, got %v", vs)
+	}
+	if stmts, err := beforeMutable.BuildDorisAlterTableSQL(lscNilToTrue, ""); err != nil || !reflect.DeepEqual(stmts, []string{`ALTER TABLE internal.telemetry.model_eval_telemetry SET ("light_schema_change" = "true");`}) {
+		t.Errorf("expected false -> nil light_schema_change to emit SET true, got (%v, %v)", stmts, err)
+	}
+
+	// StarRocks ignores unmaterialized Doris-only options during ALTER and schema migration.
+	srBefore := base
+	srBefore.AutoPartitionTimeUnit = "DAY"
+	srBefore.CompactionPolicy = "time_series"
+	srBefore.GroupCommitIntervalMs = 1000
+	srBefore.LightSchemaChange = &lscTrue
+	srAfter := base
+	srAfter.AutoPartitionTimeUnit = "MONTH"
+	srAfter.CompactionPolicy = "size_based"
+	srAfter.GroupCommitIntervalMs = 0
+	srAfter.LightSchemaChange = &lscFalse
+	if stmts, err := srBefore.BuildStarRocksAlterTableSQL(srAfter, ""); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected StarRocks ALTER to ignore Doris-only option changes, got (%v, %v)", stmts, err)
+	}
+	if stmts, err := BuildStarRocksSchemaMigrationSQL([]DorisTableDescriptor{srBefore}, []DorisTableDescriptor{srAfter}, "", 0); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected StarRocks migration to ignore Doris-only option changes, got (%v, %v)", stmts, err)
+	}
+}
