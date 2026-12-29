@@ -1084,16 +1084,16 @@ func TestDorisLinter_AutoPartitionAndTableProps(t *testing.T) {
 			{ColumnName: "id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true},
 		},
 	}
-	tenantExplicit200 := tenantDefault
-	tenantExplicit200.GroupCommitIntervalMs = 200
-	if stmts, err := tenantDefault.BuildDorisAlterTableSQL(tenantExplicit200, "acme"); err != nil || len(stmts) != 0 {
-		t.Fatalf("expected no ALTER when TENANT default 0 matches explicit 200, got (%v, %v)", stmts, err)
+	tenantExplicit2000 := tenantDefault
+	tenantExplicit2000.GroupCommitIntervalMs = 2000
+	if stmts, err := tenantDefault.BuildDorisAlterTableSQL(tenantExplicit2000, "acme"); err != nil || len(stmts) != 0 {
+		t.Fatalf("expected no ALTER when TENANT default 0 matches explicit 2000, got (%v, %v)", stmts, err)
 	}
-	// TENANT scope resetting explicit 1000 -> 0 restores default 200.
+	// TENANT scope resetting explicit 1000 -> 0 restores default 2000.
 	tenant1000 := tenantDefault
 	tenant1000.GroupCommitIntervalMs = 1000
-	if stmts, err := tenant1000.BuildDorisAlterTableSQL(tenantDefault, "acme"); err != nil || !reflect.DeepEqual(stmts, []string{`ALTER TABLE internal.tenant_acme.events SET ("group_commit_interval_ms" = "200");`}) {
-		t.Fatalf("expected TENANT reset 1000 -> 0 to emit 200, got (%v, %v)", stmts, err)
+	if stmts, err := tenant1000.BuildDorisAlterTableSQL(tenantDefault, "acme"); err != nil || !reflect.DeepEqual(stmts, []string{`ALTER TABLE internal.tenant_acme.events SET ("group_commit_interval_ms" = "2000");`}) {
+		t.Fatalf("expected TENANT reset 1000 -> 0 to emit 2000, got (%v, %v)", stmts, err)
 	}
 
 	// Non-tenant resetting explicit positive group_commit_interval_ms -> 0 returns explicit error.

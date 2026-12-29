@@ -1227,11 +1227,14 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 }
 
 func effectiveDorisGroupCommitIntervalMs(t DorisTableDescriptor) int32 {
+	if t.DisableGroupCommit {
+		return 0
+	}
 	if t.GroupCommitIntervalMs > 0 {
 		return t.GroupCommitIntervalMs
 	}
 	if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
-		return 200
+		return 2000
 	}
 	return 0
 }

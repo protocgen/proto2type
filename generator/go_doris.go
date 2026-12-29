@@ -355,6 +355,9 @@ func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) m
 		"isValidDorisDynamicPartitionTimeUnit",
 		"isValidDorisAutoPartitionTimeUnit",
 		"isValidDorisCompactionPolicy",
+		"isValidDorisBucketTier",
+		"isValidDorisAnnQuantizer",
+		"tenantDorisBucketPlaceholder",
 		"parseDorisAutoPartitionSpec",
 		"effectiveDorisGroupCommitIntervalMs",
 		"effectiveDorisLightSchemaChange",
@@ -515,6 +518,46 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	}
 	if meta.GroupCommitIntervalMs < 0 {
 		return fmt.Errorf("message %s: group_commit_interval_ms cannot be negative (%d)", fullName, meta.GroupCommitIntervalMs)
+	}
+	if meta.DisableGroupCommit && meta.GroupCommitIntervalMs > 0 {
+		return fmt.Errorf("message %s: disable_group_commit and group_commit_interval_ms (%d) are mutually exclusive", fullName, meta.GroupCommitIntervalMs)
+	}
+	if meta.DynamicPartitionHistoryPartitionNum < 0 {
+		return fmt.Errorf("message %s: dynamic_partition_history_partition_num cannot be negative (%d)", fullName, meta.DynamicPartitionHistoryPartitionNum)
+	}
+	if meta.DynamicPartitionHistoryPartitionNum > 0 && (meta.DynamicPartitionCreateHistoryPartition == nil || !*meta.DynamicPartitionCreateHistoryPartition) {
+		return fmt.Errorf("message %s: dynamic_partition_history_partition_num (%d) requires dynamic_partition_create_history_partition = true", fullName, meta.DynamicPartitionHistoryPartitionNum)
+	}
+	if !isValidBucketTier(meta.BucketTier) {
+		return fmt.Errorf("message %s: unsupported bucket_tier %q (must be TENANT_BUCKETS, TENANT_SMALL_BUCKETS, or TENANT_CONFIG_BUCKETS)", fullName, meta.BucketTier)
+	}
+	if !isValidAnnQuantizer(meta.AnnQuantizer) {
+		return fmt.Errorf("message %s: unsupported ann_quantizer %q (must be flat, sq8, sq4, or pq)", fullName, meta.AnnQuantizer)
+	}
+	if len(meta.RowStoreColumns) > 0 && !meta.StoreRowColumn {
+		return fmt.Errorf("message %s: row_store_columns requires store_row_column = true", fullName)
+	}
+	for _, rc := range meta.RowStoreColumns {
+		if !isValidSQLIdentifier(rc) {
+			return fmt.Errorf("message %s: invalid SQL identifier in row_store_columns %q", fullName, rc)
+		}
+	}
+	if len(meta.ClusterKey) > 0 && len(meta.UniqueKeyColumns) == 0 {
+		hasUK := false
+		for _, f := range msg.Fields {
+			if cm := extractDorisColumnMeta(f); cm != nil && cm.IsUniqueKey {
+				hasUK = true
+				break
+			}
+		}
+		if !hasUK {
+			return fmt.Errorf("message %s: cluster_key requires a UNIQUE KEY table", fullName)
+		}
+	}
+	for _, ck := range meta.ClusterKey {
+		if !isValidSQLIdentifier(ck) {
+			return fmt.Errorf("message %s: invalid SQL identifier in cluster_key %q", fullName, ck)
+		}
 	}
 	if !isValidCompactionPolicy(meta.CompactionPolicy) {
 		return fmt.Errorf("message %s: unsupported compaction_policy %q (must be \"time_series\" or \"size_based\")", fullName, meta.CompactionPolicy)
@@ -1073,41 +1116,49 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 	}
 
 	desc := DorisTableDescriptor{
-		TableName:                meta.TableName,
-		MessageName:              msg.GoIdent.GoName,
-		DatabaseScope:            meta.DatabaseScope,
-		DatabaseName:             strings.TrimSpace(meta.DatabaseName),
-		SyncTier:                 meta.SyncTier,
-		UniqueKeyColumns:         uks,
-		PartitionByColumns:       partCols,
-		ColocateGroup:            meta.ColocateGroup,
-		SequenceCol:              seqCol,
-		InvertedIndexColumns:     invCols,
-		NgramBfColumns:           ngramCols,
-		BloomFilterColumns:       bloomCols,
-		DistributedByColumn:      meta.DistributedByColumn,
-		DistributionColumns:      distCols,
-		DuplicateKeyColumns:      dupKeys,
-		FileCacheTTLSeconds:      meta.FileCacheTTLSeconds,
-		EmbeddingDimension:       meta.EmbeddingDimension,
-		StorageVaultName:         meta.StorageVaultName,
-		IcebergCatalog:           meta.IcebergCatalog,
-		WriterService:            meta.WriterService,
-		ReaderServices:           append([]string(nil), meta.ReaderServices...),
-		Buckets:                  int(meta.Buckets),
-		DynamicPartitionTimeUnit: dynUnit,
-		DynamicPartitionStart:    meta.DynamicPartitionStart,
-		DynamicPartitionEnd:      meta.DynamicPartitionEnd,
-		DynamicPartitionPrefix:   strings.TrimSpace(meta.DynamicPartitionPrefix),
-		AutoPartitionTimeUnit:    autoUnit,
-		GroupCommitIntervalMs:    meta.GroupCommitIntervalMs,
-		CompactionPolicy:         compactionPolicy,
-		LightSchemaChange:        cloneBoolPtr(meta.LightSchemaChange),
-		Comment:                  tableComment,
-		Domain:                   meta.Domain,
-		Tags:                     append([]string(nil), meta.Tags...),
-		SemanticRelations:        append([]string(nil), meta.SemanticRelations...),
-		Columns:                  colDescs,
+		TableName:                              meta.TableName,
+		MessageName:                            msg.GoIdent.GoName,
+		DatabaseScope:                          meta.DatabaseScope,
+		DatabaseName:                           strings.TrimSpace(meta.DatabaseName),
+		SyncTier:                               meta.SyncTier,
+		UniqueKeyColumns:                       uks,
+		PartitionByColumns:                     partCols,
+		ColocateGroup:                          meta.ColocateGroup,
+		SequenceCol:                            seqCol,
+		InvertedIndexColumns:                   invCols,
+		NgramBfColumns:                         ngramCols,
+		BloomFilterColumns:                     bloomCols,
+		DistributedByColumn:                    meta.DistributedByColumn,
+		DistributionColumns:                    distCols,
+		DuplicateKeyColumns:                    dupKeys,
+		FileCacheTTLSeconds:                    meta.FileCacheTTLSeconds,
+		EmbeddingDimension:                     meta.EmbeddingDimension,
+		StorageVaultName:                       meta.StorageVaultName,
+		IcebergCatalog:                         meta.IcebergCatalog,
+		WriterService:                          meta.WriterService,
+		ReaderServices:                         append([]string(nil), meta.ReaderServices...),
+		Buckets:                                int(meta.Buckets),
+		DynamicPartitionTimeUnit:               dynUnit,
+		DynamicPartitionStart:                  meta.DynamicPartitionStart,
+		DynamicPartitionEnd:                    meta.DynamicPartitionEnd,
+		DynamicPartitionPrefix:                 strings.TrimSpace(meta.DynamicPartitionPrefix),
+		AutoPartitionTimeUnit:                  autoUnit,
+		GroupCommitIntervalMs:                  meta.GroupCommitIntervalMs,
+		CompactionPolicy:                       compactionPolicy,
+		LightSchemaChange:                      cloneBoolPtr(meta.LightSchemaChange),
+		StoreRowColumn:                         meta.StoreRowColumn,
+		RowStoreColumns:                        append([]string(nil), meta.RowStoreColumns...),
+		ClusterKey:                             append([]string(nil), meta.ClusterKey...),
+		BucketTier:                             strings.ToUpper(strings.TrimSpace(meta.BucketTier)),
+		DynamicPartitionCreateHistoryPartition: cloneBoolPtr(meta.DynamicPartitionCreateHistoryPartition),
+		DynamicPartitionHistoryPartitionNum:    meta.DynamicPartitionHistoryPartitionNum,
+		DisableGroupCommit:                     meta.DisableGroupCommit,
+		AnnQuantizer:                           strings.ToLower(strings.TrimSpace(meta.AnnQuantizer)),
+		Comment:                                tableComment,
+		Domain:                                 meta.Domain,
+		Tags:                                   append([]string(nil), meta.Tags...),
+		SemanticRelations:                      append([]string(nil), meta.SemanticRelations...),
+		Columns:                                colDescs,
 	}
 
 	return &dorisTableIR{
@@ -2454,9 +2505,17 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tDynamicPartitionPrefix   string")
 	g.P("\tAutoPartitionTimeUnit    string")
 	g.P("\tGroupCommitIntervalMs    int32")
-	g.P("\tCompactionPolicy         string")
-	g.P("\tLightSchemaChange        *bool")
-	g.P("\tEnableMoW                bool")
+	g.P("\tCompactionPolicy                       string")
+	g.P("\tLightSchemaChange                      *bool")
+	g.P("\tStoreRowColumn                         bool")
+	g.P("\tRowStoreColumns                        []string")
+	g.P("\tClusterKey                             []string")
+	g.P("\tBucketTier                             string")
+	g.P("\tDynamicPartitionCreateHistoryPartition *bool")
+	g.P("\tDynamicPartitionHistoryPartitionNum    int32")
+	g.P("\tDisableGroupCommit                     bool")
+	g.P("\tAnnQuantizer                           string")
+	g.P("\tEnableMoW                              bool")
 	g.P("\tComment                  string")
 	g.P("\tDomain                   string")
 	g.P("\tTags                     []string")
@@ -2650,6 +2709,38 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\treturn true")
 	g.P("\tdefault:")
 	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisBucketTier(s string) bool {")
+	g.P("\tswitch ", stringsToUpper, "(", stringsTrimSpace, "(s)) {")
+	g.P("\tcase \"\", \"TENANT_BUCKETS\", \"TENANT_SMALL_BUCKETS\", \"TENANT_CONFIG_BUCKETS\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisAnnQuantizer(s string) bool {")
+	g.P("\tswitch ", stringsToLower, "(", stringsTrimSpace, "(s)) {")
+	g.P("\tcase \"\", \"flat\", \"sq8\", \"sq4\", \"pq\":")
+	g.P("\t\treturn true")
+	g.P("\tdefault:")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func tenantDorisBucketPlaceholder(tier string) string {")
+	g.P("\tswitch ", stringsToUpper, "(", stringsTrimSpace, "(tier)) {")
+	g.P("\tcase \"TENANT_SMALL_BUCKETS\":")
+	g.P("\t\treturn \"${TENANT_SMALL_BUCKETS}\"")
+	g.P("\tcase \"TENANT_CONFIG_BUCKETS\":")
+	g.P("\t\treturn \"${TENANT_CONFIG_BUCKETS}\"")
+	g.P("\tdefault:")
+	g.P("\t\treturn \"${TENANT_BUCKETS}\"")
 	g.P("\t}")
 	g.P("}")
 	g.P()
@@ -2871,6 +2962,43 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif t.GroupCommitIntervalMs < 0 {")
 	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.DisableGroupCommit && t.GroupCommitIntervalMs > 0 {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.DynamicPartitionHistoryPartitionNum < 0 {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif !isValidDorisBucketTier(t.BucketTier) || !isValidDorisAnnQuantizer(t.AnnQuantizer) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif t.DynamicPartitionHistoryPartitionNum > 0 && (t.DynamicPartitionCreateHistoryPartition == nil || !*t.DynamicPartitionCreateHistoryPartition) {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tif len(t.RowStoreColumns) > 0 && !t.StoreRowColumn {")
+	g.P("\t\treturn false")
+	g.P("\t}")
+	g.P("\tfor _, rc := range t.RowStoreColumns {")
+	g.P("\t\tif !isValidDorisSQLIdentifier(rc) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tfor _, ck := range t.ClusterKey {")
+	g.P("\t\tif !isValidDorisSQLIdentifier(ck) {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif len(t.ClusterKey) > 0 && len(t.UniqueKeyColumns) == 0 {")
+	g.P("\t\thasUK := false")
+	g.P("\t\tfor _, c := range t.Columns {")
+	g.P("\t\t\tif c.IsUniqueKey {")
+	g.P("\t\t\t\thasUK = true")
+	g.P("\t\t\t\tbreak")
+	g.P("\t\t\t}")
+	g.P("\t\t}")
+	g.P("\t\tif !hasUK {")
+	g.P("\t\t\treturn false")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif !isValidDorisCompactionPolicy(t.CompactionPolicy) {")
 	g.P("\t\treturn false")
@@ -3477,7 +3605,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif !ok {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
-	g.P("\tbucketStr := \"${TENANT_BUCKETS}\"")
+	g.P("\tbucketStr := tenantDorisBucketPlaceholder(t.BucketTier)")
 	g.P("\tif buckets > 0 {")
 	g.P("\t\tbucketStr = ", strconvItoa, "(buckets)")
 	g.P("\t} else if t.Buckets > 0 {")
@@ -3567,9 +3695,13 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif len(uks) == 0 {")
 	g.P("\t\tif embDim, ok := resolveDorisEmbeddingDimension(t); ok {")
+	g.P("\t\t\tannProps := ", fmtSprintf, "(`\"index_type\" = \"hnsw\", \"metric_type\" = \"l2_distance\", \"dim\" = \"%d\"`, embDim)")
+	g.P("\t\t\tif q := ", stringsToLower, "(", stringsTrimSpace, "(t.AnnQuantizer)); q != \"\" {")
+	g.P("\t\t\t\tannProps += ", fmtSprintf, "(\", \\\"quantizer\\\" = %q\", q)")
+	g.P("\t\t\t}")
 	g.P("\t\t\tfor _, c := range orderedCols {")
 	g.P("\t\t\t\tif c.ColumnName == \"embedding\" && !c.Nullable && colTypes[c.ColumnName] == \"ARRAY<FLOAT>\" {")
-	g.P("\t\t\t\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_%s_hnsw (%s) USING ANN PROPERTIES (\"index_type\" = \"hnsw\", \"metric_type\" = \"l2_distance\", \"dim\" = \"%d\")`, c.ColumnName, formatDorisDDLColumnIdent(c.ColumnName), embDim))")
+	g.P("\t\t\t\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_%s_hnsw (%s) USING ANN PROPERTIES (%s)`, c.ColumnName, formatDorisDDLColumnIdent(c.ColumnName), annProps))")
 	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
@@ -3606,6 +3738,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(\"UNIQUE KEY(\")")
 	g.P("\t\tb.WriteString(formatDorisDDLColumnIdentList(uks))")
 	g.P("\t\tb.WriteString(\")\\n\")")
+	g.P("\t\tif len(t.ClusterKey) > 0 {")
+	g.P("\t\t\tb.WriteString(\"CLUSTER BY(\")")
+	g.P("\t\t\tb.WriteString(formatDorisDDLColumnIdentList(dedupDorisColumnList(t.ClusterKey)))")
+	g.P("\t\t\tb.WriteString(\")\\n\")")
+	g.P("\t\t}")
 	g.P("\t\tif len(distCols) == 0 {")
 	g.P("\t\t\tif len(uks) > 1 && uks[0] == \"tenant_id\" {")
 	g.P("\t\t\t\tdistCols = []string{uks[1]}")
@@ -3689,13 +3826,19 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif t.FileCacheTTLSeconds > 0 {")
 	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"file_cache_ttl_seconds\" = \"%d\"`, t.FileCacheTTLSeconds))")
-	g.P("\t} else if t.DatabaseScope == \"GLOBAL_TERMINOLOGY\" {")
-	g.P("\t\tprops = append(props, `    \"file_cache_ttl_seconds\" = \"604800\"`)")
 	g.P("\t}")
-	g.P("\tif t.GroupCommitIntervalMs > 0 {")
-	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"group_commit_interval_ms\" = \"%d\"`, t.GroupCommitIntervalMs))")
-	g.P("\t} else if t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
-	g.P("\t\tprops = append(props, `    \"group_commit_interval_ms\" = \"200\"`)")
+	g.P("\tif !t.DisableGroupCommit {")
+	g.P("\t\tif t.GroupCommitIntervalMs > 0 {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`    \"group_commit_interval_ms\" = \"%d\"`, t.GroupCommitIntervalMs))")
+	g.P("\t\t} else if t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
+	g.P("\t\t\tprops = append(props, `    \"group_commit_interval_ms\" = \"2000\"`)")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif t.StoreRowColumn {")
+	g.P("\t\tprops = append(props, `    \"store_row_column\" = \"true\"`)")
+	g.P("\t\tif rsCols := dedupDorisColumnList(t.RowStoreColumns); len(rsCols) > 0 {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`    \"row_store_columns\" = %q`, ", stringsJoin, "(rsCols, \",\")))")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif cp := ", stringsToLower, "(", stringsTrimSpace, "(t.CompactionPolicy)); cp != \"\" {")
 	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"compaction_policy\" = %q`, cp))")
@@ -3738,8 +3881,11 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.end\" = \"%d\"`, t.DynamicPartitionEnd),")
 	g.P("\t\t", fmtSprintf, "(`    \"dynamic_partition.prefix\" = %q`, dynPrefix),")
 	g.P("\t)")
-	g.P("\tif bucketStr != \"\" && bucketStr != \"AUTO\" {")
-	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"dynamic_partition.buckets\" = %q`, bucketStr))")
+	g.P("\tif t.DynamicPartitionCreateHistoryPartition != nil {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"dynamic_partition.create_history_partition\" = \"%t\"`, *t.DynamicPartitionCreateHistoryPartition))")
+	g.P("\t}")
+	g.P("\tif t.DynamicPartitionHistoryPartitionNum > 0 {")
+	g.P("\t\tprops = append(props, ", fmtSprintf, "(`    \"dynamic_partition.history_partition_num\" = \"%d\"`, t.DynamicPartitionHistoryPartitionNum))")
 	g.P("\t}")
 	g.P("\treturn props")
 	g.P("}")
@@ -3806,7 +3952,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif !ok {")
 	g.P("\t\treturn \"\"")
 	g.P("\t}")
-	g.P("\tbucketStr := \"${TENANT_BUCKETS}\"")
+	g.P("\tbucketStr := tenantDorisBucketPlaceholder(t.BucketTier)")
 	g.P("\tif buckets > 0 {")
 	g.P("\t\tbucketStr = ", strconvItoa, "(buckets)")
 	g.P("\t} else if t.Buckets > 0 {")
@@ -4819,11 +4965,14 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\treturn ", fmtSprintf, "(\"ALTER TABLE %s SET (%s);\", fullTableName, ", stringsJoin, "(props, \", \")), nil")
 	g.P("}")
 	g.P("func effectiveDorisGroupCommitIntervalMs(t DorisTableDescriptor) int32 {")
+	g.P("\tif t.DisableGroupCommit {")
+	g.P("\t\treturn 0")
+	g.P("\t}")
 	g.P("\tif t.GroupCommitIntervalMs > 0 {")
 	g.P("\t\treturn t.GroupCommitIntervalMs")
 	g.P("\t}")
 	g.P("\tif t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
-	g.P("\t\treturn 200")
+	g.P("\t\treturn 2000")
 	g.P("\t}")
 	g.P("\treturn 0")
 	g.P("}")
@@ -6780,6 +6929,30 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	}
 	if d.LightSchemaChange != nil {
 		g.P("\t\tLightSchemaChange:        func() *bool { v := ", *d.LightSchemaChange, "; return &v }(),")
+	}
+	if d.StoreRowColumn {
+		g.P("\t\tStoreRowColumn:           true,")
+	}
+	if len(d.RowStoreColumns) > 0 {
+		g.P("\t\tRowStoreColumns:          ", formatGoStringSliceLiteral(d.RowStoreColumns), ",")
+	}
+	if len(d.ClusterKey) > 0 {
+		g.P("\t\tClusterKey:               ", formatGoStringSliceLiteral(d.ClusterKey), ",")
+	}
+	if d.BucketTier != "" {
+		g.P("\t\tBucketTier:               ", fmt.Sprintf("%q", d.BucketTier), ",")
+	}
+	if d.DynamicPartitionCreateHistoryPartition != nil {
+		g.P("\t\tDynamicPartitionCreateHistoryPartition: func() *bool { v := ", *d.DynamicPartitionCreateHistoryPartition, "; return &v }(),")
+	}
+	if d.DynamicPartitionHistoryPartitionNum > 0 {
+		g.P("\t\tDynamicPartitionHistoryPartitionNum:    ", d.DynamicPartitionHistoryPartitionNum, ",")
+	}
+	if d.DisableGroupCommit {
+		g.P("\t\tDisableGroupCommit:       true,")
+	}
+	if d.AnnQuantizer != "" {
+		g.P("\t\tAnnQuantizer:             ", fmt.Sprintf("%q", d.AnnQuantizer), ",")
 	}
 	if d.Comment != "" {
 		g.P("\t\tComment:                  ", fmt.Sprintf("%q", d.Comment), ",")

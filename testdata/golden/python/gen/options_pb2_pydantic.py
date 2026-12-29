@@ -177,9 +177,17 @@ metadata on a message. Wire-compatible with legacy table metadata extension 5020
     semantic_relations: list[str] = Field(default_factory=list, description='Logical table-level semantic relation specs (e.g. \"patient_id -> patients.patient_id [N:1] [entity=patient]\"). Decoded from field 34 on TableOptions (ext 1307) and field 32 on legacy TableMeta (ext 50201).')
     distributed_by_columns: list[str] = Field(default_factory=list, description='Multi-column hash distribution columns for Doris / StarRocks (e.g. [\"tenant_id\", \"report_id_hash\"]).')
     auto_partition_time_unit: str = Field(default='', description="Doris 4.x AUTO PARTITION time unit (\"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\"). Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, \'<lower_unit>\')) () Mutually exclusive with dynamic_partition_time_unit.")
-    group_commit_interval_ms: int = Field(default=0, description='Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default \"200\").')
+    group_commit_interval_ms: int = Field(default=0, description='Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default \"2000\").')
     compaction_policy: str = Field(default='', description='Doris compaction policy (\"time_series\" for DUPLICATE KEY only, or \"size_based\").')
     light_schema_change: bool | None = Field(default=None, description='Optional Doris light_schema_change table property.')
+    store_row_column: bool = Field(default=False, description='Enable Doris hybrid row+column storage for SHORT-CIRCUIT point lookups (Doris-only; forbidden on AGGREGATE KEY).')
+    row_store_columns: list[str] = Field(default_factory=list, description='Restrict row-store persistence to a column subset when store_row_column is true.')
+    cluster_key: list[str] = Field(default_factory=list, description='Doris 4.2 CLUSTER BY sort-key columns on UNIQUE KEY MoW tables (Doris-only).')
+    bucket_tier: str = Field(default='', description='Tenant bucket tier placeholder (\"TENANT_BUCKETS\", \"TENANT_SMALL_BUCKETS\", \"TENANT_CONFIG_BUCKETS\").')
+    dynamic_partition_create_history_partition: bool | None = Field(default=None, description='Explicit dynamic_partition.create_history_partition property (recommended true whenever history_partition_num > 0).')
+    dynamic_partition_history_partition_num: int = Field(default=0, description='Explicit dynamic_partition.history_partition_num count (> 0).')
+    disable_group_commit: bool = Field(default=False, description='Omit group_commit_interval_ms property even for TENANT scope (e.g., deterministic Stream Load tables).')
+    ann_quantizer: str = Field(default='', description='Doris 4.2 ANN vector index quantizer (e.g., \"flat\", \"sq8\", \"sq4\", \"pq\").')
 
 
 def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: list[str]) -> None:
@@ -264,6 +272,22 @@ def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: 
             dst.compaction_policy = src.compaction_policy
         elif path == "light_schema_change":
             dst.light_schema_change = src.light_schema_change
+        elif path == "store_row_column":
+            dst.store_row_column = src.store_row_column
+        elif path == "row_store_columns":
+            dst.row_store_columns = copy.deepcopy(src.row_store_columns)
+        elif path == "cluster_key":
+            dst.cluster_key = copy.deepcopy(src.cluster_key)
+        elif path == "bucket_tier":
+            dst.bucket_tier = src.bucket_tier
+        elif path == "dynamic_partition_create_history_partition":
+            dst.dynamic_partition_create_history_partition = src.dynamic_partition_create_history_partition
+        elif path == "dynamic_partition_history_partition_num":
+            dst.dynamic_partition_history_partition_num = src.dynamic_partition_history_partition_num
+        elif path == "disable_group_commit":
+            dst.disable_group_commit = src.disable_group_commit
+        elif path == "ann_quantizer":
+            dst.ann_quantizer = src.ann_quantizer
 
 class MessageOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)

@@ -26,7 +26,7 @@ PROPERTIES (
     "function_column.sequence_col" = "publication_generation",
     "colocate_with" = "patient_cg",
     "file_cache_ttl_seconds" = "604800",
-    "group_commit_interval_ms" = "200",
+    "group_commit_interval_ms" = "2000",
     "bloom_filter_columns" = "patient_id"
 );
 

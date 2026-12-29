@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v7.34.1
-// source: proto2type/options.proto
+// source: proto/proto2type/options.proto
 
 package proto2type
 
@@ -69,11 +69,11 @@ func (x DataClassification) String() string {
 }
 
 func (DataClassification) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto2type_options_proto_enumTypes[0].Descriptor()
+	return file_proto_proto2type_options_proto_enumTypes[0].Descriptor()
 }
 
 func (DataClassification) Type() protoreflect.EnumType {
-	return &file_proto2type_options_proto_enumTypes[0]
+	return &file_proto_proto2type_options_proto_enumTypes[0]
 }
 
 func (x DataClassification) Number() protoreflect.EnumNumber {
@@ -82,7 +82,7 @@ func (x DataClassification) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DataClassification.Descriptor instead.
 func (DataClassification) EnumDescriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{0}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{0}
 }
 
 // RlsDimension identifies the row-level security scope dimension represented
@@ -126,11 +126,11 @@ func (x RlsDimension) String() string {
 }
 
 func (RlsDimension) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto2type_options_proto_enumTypes[1].Descriptor()
+	return file_proto_proto2type_options_proto_enumTypes[1].Descriptor()
 }
 
 func (RlsDimension) Type() protoreflect.EnumType {
-	return &file_proto2type_options_proto_enumTypes[1]
+	return &file_proto_proto2type_options_proto_enumTypes[1]
 }
 
 func (x RlsDimension) Number() protoreflect.EnumNumber {
@@ -139,7 +139,7 @@ func (x RlsDimension) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RlsDimension.Descriptor instead.
 func (RlsDimension) EnumDescriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{1}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{1}
 }
 
 type OptionalBool int32
@@ -175,11 +175,11 @@ func (x OptionalBool) String() string {
 }
 
 func (OptionalBool) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto2type_options_proto_enumTypes[2].Descriptor()
+	return file_proto_proto2type_options_proto_enumTypes[2].Descriptor()
 }
 
 func (OptionalBool) Type() protoreflect.EnumType {
-	return &file_proto2type_options_proto_enumTypes[2]
+	return &file_proto_proto2type_options_proto_enumTypes[2]
 }
 
 func (x OptionalBool) Number() protoreflect.EnumNumber {
@@ -188,7 +188,7 @@ func (x OptionalBool) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OptionalBool.Descriptor instead.
 func (OptionalBool) EnumDescriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{2}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{2}
 }
 
 type MessageOptions struct {
@@ -203,7 +203,7 @@ type MessageOptions struct {
 
 func (x *MessageOptions) Reset() {
 	*x = MessageOptions{}
-	mi := &file_proto2type_options_proto_msgTypes[0]
+	mi := &file_proto_proto2type_options_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -215,7 +215,7 @@ func (x *MessageOptions) String() string {
 func (*MessageOptions) ProtoMessage() {}
 
 func (x *MessageOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[0]
+	mi := &file_proto_proto2type_options_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -228,7 +228,7 @@ func (x *MessageOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageOptions.ProtoReflect.Descriptor instead.
 func (*MessageOptions) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{0}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *MessageOptions) GetSkip() bool {
@@ -312,19 +312,35 @@ type TableOptions struct {
 	// Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, '<lower_unit>')) ()
 	// Mutually exclusive with dynamic_partition_time_unit.
 	AutoPartitionTimeUnit string `protobuf:"bytes,36,opt,name=auto_partition_time_unit,json=autoPartitionTimeUnit,proto3" json:"auto_partition_time_unit,omitempty"`
-	// Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "200").
+	// Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "2000").
 	GroupCommitIntervalMs int32 `protobuf:"varint,37,opt,name=group_commit_interval_ms,json=groupCommitIntervalMs,proto3" json:"group_commit_interval_ms,omitempty"`
 	// Doris compaction policy ("time_series" for DUPLICATE KEY only, or "size_based").
 	CompactionPolicy string `protobuf:"bytes,38,opt,name=compaction_policy,json=compactionPolicy,proto3" json:"compaction_policy,omitempty"`
 	// Optional Doris light_schema_change table property.
 	LightSchemaChange *bool `protobuf:"varint,39,opt,name=light_schema_change,json=lightSchemaChange,proto3,oneof" json:"light_schema_change,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Enable Doris hybrid row+column storage for SHORT-CIRCUIT point lookups (Doris-only; forbidden on AGGREGATE KEY).
+	StoreRowColumn bool `protobuf:"varint,40,opt,name=store_row_column,json=storeRowColumn,proto3" json:"store_row_column,omitempty"`
+	// Restrict row-store persistence to a column subset when store_row_column is true.
+	RowStoreColumns []string `protobuf:"bytes,41,rep,name=row_store_columns,json=rowStoreColumns,proto3" json:"row_store_columns,omitempty"`
+	// Doris 4.2 CLUSTER BY sort-key columns on UNIQUE KEY MoW tables (Doris-only).
+	ClusterKey []string `protobuf:"bytes,42,rep,name=cluster_key,json=clusterKey,proto3" json:"cluster_key,omitempty"`
+	// Tenant bucket tier placeholder ("TENANT_BUCKETS", "TENANT_SMALL_BUCKETS", "TENANT_CONFIG_BUCKETS").
+	BucketTier string `protobuf:"bytes,43,opt,name=bucket_tier,json=bucketTier,proto3" json:"bucket_tier,omitempty"`
+	// Explicit dynamic_partition.create_history_partition property (recommended true whenever history_partition_num > 0).
+	DynamicPartitionCreateHistoryPartition *bool `protobuf:"varint,44,opt,name=dynamic_partition_create_history_partition,json=dynamicPartitionCreateHistoryPartition,proto3,oneof" json:"dynamic_partition_create_history_partition,omitempty"`
+	// Explicit dynamic_partition.history_partition_num count (> 0).
+	DynamicPartitionHistoryPartitionNum int32 `protobuf:"varint,45,opt,name=dynamic_partition_history_partition_num,json=dynamicPartitionHistoryPartitionNum,proto3" json:"dynamic_partition_history_partition_num,omitempty"`
+	// Omit group_commit_interval_ms property even for TENANT scope (e.g., deterministic Stream Load tables).
+	DisableGroupCommit bool `protobuf:"varint,46,opt,name=disable_group_commit,json=disableGroupCommit,proto3" json:"disable_group_commit,omitempty"`
+	// Doris 4.2 ANN vector index quantizer (e.g., "flat", "sq8", "sq4", "pq").
+	AnnQuantizer  string `protobuf:"bytes,47,opt,name=ann_quantizer,json=annQuantizer,proto3" json:"ann_quantizer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TableOptions) Reset() {
 	*x = TableOptions{}
-	mi := &file_proto2type_options_proto_msgTypes[1]
+	mi := &file_proto_proto2type_options_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -336,7 +352,7 @@ func (x *TableOptions) String() string {
 func (*TableOptions) ProtoMessage() {}
 
 func (x *TableOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[1]
+	mi := &file_proto_proto2type_options_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -349,7 +365,7 @@ func (x *TableOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableOptions.ProtoReflect.Descriptor instead.
 func (*TableOptions) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{1}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *TableOptions) GetTableName() string {
@@ -625,6 +641,62 @@ func (x *TableOptions) GetLightSchemaChange() bool {
 	return false
 }
 
+func (x *TableOptions) GetStoreRowColumn() bool {
+	if x != nil {
+		return x.StoreRowColumn
+	}
+	return false
+}
+
+func (x *TableOptions) GetRowStoreColumns() []string {
+	if x != nil {
+		return x.RowStoreColumns
+	}
+	return nil
+}
+
+func (x *TableOptions) GetClusterKey() []string {
+	if x != nil {
+		return x.ClusterKey
+	}
+	return nil
+}
+
+func (x *TableOptions) GetBucketTier() string {
+	if x != nil {
+		return x.BucketTier
+	}
+	return ""
+}
+
+func (x *TableOptions) GetDynamicPartitionCreateHistoryPartition() bool {
+	if x != nil && x.DynamicPartitionCreateHistoryPartition != nil {
+		return *x.DynamicPartitionCreateHistoryPartition
+	}
+	return false
+}
+
+func (x *TableOptions) GetDynamicPartitionHistoryPartitionNum() int32 {
+	if x != nil {
+		return x.DynamicPartitionHistoryPartitionNum
+	}
+	return 0
+}
+
+func (x *TableOptions) GetDisableGroupCommit() bool {
+	if x != nil {
+		return x.DisableGroupCommit
+	}
+	return false
+}
+
+func (x *TableOptions) GetAnnQuantizer() string {
+	if x != nil {
+		return x.AnnQuantizer
+	}
+	return ""
+}
+
 // IndexDef defines a single or composite relational index on a table.
 type IndexDef struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -648,7 +720,7 @@ type IndexDef struct {
 
 func (x *IndexDef) Reset() {
 	*x = IndexDef{}
-	mi := &file_proto2type_options_proto_msgTypes[2]
+	mi := &file_proto_proto2type_options_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -660,7 +732,7 @@ func (x *IndexDef) String() string {
 func (*IndexDef) ProtoMessage() {}
 
 func (x *IndexDef) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[2]
+	mi := &file_proto_proto2type_options_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -673,7 +745,7 @@ func (x *IndexDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexDef.ProtoReflect.Descriptor instead.
 func (*IndexDef) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{2}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *IndexDef) GetName() string {
@@ -740,7 +812,7 @@ type ForeignKeyDef struct {
 
 func (x *ForeignKeyDef) Reset() {
 	*x = ForeignKeyDef{}
-	mi := &file_proto2type_options_proto_msgTypes[3]
+	mi := &file_proto_proto2type_options_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -752,7 +824,7 @@ func (x *ForeignKeyDef) String() string {
 func (*ForeignKeyDef) ProtoMessage() {}
 
 func (x *ForeignKeyDef) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[3]
+	mi := &file_proto_proto2type_options_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -765,7 +837,7 @@ func (x *ForeignKeyDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForeignKeyDef.ProtoReflect.Descriptor instead.
 func (*ForeignKeyDef) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{3}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ForeignKeyDef) GetName() string {
@@ -821,7 +893,7 @@ type CheckDef struct {
 
 func (x *CheckDef) Reset() {
 	*x = CheckDef{}
-	mi := &file_proto2type_options_proto_msgTypes[4]
+	mi := &file_proto_proto2type_options_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -833,7 +905,7 @@ func (x *CheckDef) String() string {
 func (*CheckDef) ProtoMessage() {}
 
 func (x *CheckDef) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[4]
+	mi := &file_proto_proto2type_options_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -846,7 +918,7 @@ func (x *CheckDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckDef.ProtoReflect.Descriptor instead.
 func (*CheckDef) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{4}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *CheckDef) GetName() string {
@@ -876,7 +948,7 @@ type ForeignKey struct {
 
 func (x *ForeignKey) Reset() {
 	*x = ForeignKey{}
-	mi := &file_proto2type_options_proto_msgTypes[5]
+	mi := &file_proto_proto2type_options_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -888,7 +960,7 @@ func (x *ForeignKey) String() string {
 func (*ForeignKey) ProtoMessage() {}
 
 func (x *ForeignKey) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[5]
+	mi := &file_proto_proto2type_options_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -901,7 +973,7 @@ func (x *ForeignKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForeignKey.ProtoReflect.Descriptor instead.
 func (*ForeignKey) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{5}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ForeignKey) GetRefTable() string {
@@ -973,7 +1045,7 @@ type FieldOptions struct {
 
 func (x *FieldOptions) Reset() {
 	*x = FieldOptions{}
-	mi := &file_proto2type_options_proto_msgTypes[6]
+	mi := &file_proto_proto2type_options_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -985,7 +1057,7 @@ func (x *FieldOptions) String() string {
 func (*FieldOptions) ProtoMessage() {}
 
 func (x *FieldOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[6]
+	mi := &file_proto_proto2type_options_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -998,7 +1070,7 @@ func (x *FieldOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FieldOptions.ProtoReflect.Descriptor instead.
 func (*FieldOptions) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{6}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *FieldOptions) GetDocumentId() bool {
@@ -1117,7 +1189,7 @@ type ColumnOptions struct {
 	SqlType string `protobuf:"bytes,11,opt,name=sql_type,json=sqlType,proto3" json:"sql_type,omitempty"`
 	// DEPRECATED/FORBIDDEN: JSONB column types are forbidden in relational PostgreSQL schemas.
 	//
-	// Deprecated: Marked as deprecated in proto2type/options.proto.
+	// Deprecated: Marked as deprecated in proto/proto2type/options.proto.
 	Jsonb bool `protobuf:"varint,12,opt,name=jsonb,proto3" json:"jsonb,omitempty"`
 	// Maximum character length for VARCHAR(N) in PostgreSQL.
 	Length int32 `protobuf:"varint,13,opt,name=length,proto3" json:"length,omitempty"`
@@ -1151,7 +1223,7 @@ type ColumnOptions struct {
 
 func (x *ColumnOptions) Reset() {
 	*x = ColumnOptions{}
-	mi := &file_proto2type_options_proto_msgTypes[7]
+	mi := &file_proto_proto2type_options_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1163,7 +1235,7 @@ func (x *ColumnOptions) String() string {
 func (*ColumnOptions) ProtoMessage() {}
 
 func (x *ColumnOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[7]
+	mi := &file_proto_proto2type_options_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1176,7 +1248,7 @@ func (x *ColumnOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnOptions.ProtoReflect.Descriptor instead.
 func (*ColumnOptions) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{7}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ColumnOptions) GetDorisType() string {
@@ -1256,7 +1328,7 @@ func (x *ColumnOptions) GetSqlType() string {
 	return ""
 }
 
-// Deprecated: Marked as deprecated in proto2type/options.proto.
+// Deprecated: Marked as deprecated in proto/proto2type/options.proto.
 func (x *ColumnOptions) GetJsonb() bool {
 	if x != nil {
 		return x.Jsonb
@@ -1369,7 +1441,7 @@ type SemanticRef struct {
 
 func (x *SemanticRef) Reset() {
 	*x = SemanticRef{}
-	mi := &file_proto2type_options_proto_msgTypes[8]
+	mi := &file_proto_proto2type_options_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1381,7 +1453,7 @@ func (x *SemanticRef) String() string {
 func (*SemanticRef) ProtoMessage() {}
 
 func (x *SemanticRef) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[8]
+	mi := &file_proto_proto2type_options_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1394,7 +1466,7 @@ func (x *SemanticRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SemanticRef.ProtoReflect.Descriptor instead.
 func (*SemanticRef) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{8}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SemanticRef) GetTargetTable() string {
@@ -1439,7 +1511,7 @@ type ComputedField struct {
 
 func (x *ComputedField) Reset() {
 	*x = ComputedField{}
-	mi := &file_proto2type_options_proto_msgTypes[9]
+	mi := &file_proto_proto2type_options_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1451,7 +1523,7 @@ func (x *ComputedField) String() string {
 func (*ComputedField) ProtoMessage() {}
 
 func (x *ComputedField) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[9]
+	mi := &file_proto_proto2type_options_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1464,7 +1536,7 @@ func (x *ComputedField) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComputedField.ProtoReflect.Descriptor instead.
 func (*ComputedField) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{9}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ComputedField) GetSource() string {
@@ -1494,7 +1566,7 @@ type IndexDef_IndexPart struct {
 
 func (x *IndexDef_IndexPart) Reset() {
 	*x = IndexDef_IndexPart{}
-	mi := &file_proto2type_options_proto_msgTypes[10]
+	mi := &file_proto_proto2type_options_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1506,7 +1578,7 @@ func (x *IndexDef_IndexPart) String() string {
 func (*IndexDef_IndexPart) ProtoMessage() {}
 
 func (x *IndexDef_IndexPart) ProtoReflect() protoreflect.Message {
-	mi := &file_proto2type_options_proto_msgTypes[10]
+	mi := &file_proto_proto2type_options_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1519,7 +1591,7 @@ func (x *IndexDef_IndexPart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexDef_IndexPart.ProtoReflect.Descriptor instead.
 func (*IndexDef_IndexPart) Descriptor() ([]byte, []int) {
-	return file_proto2type_options_proto_rawDescGZIP(), []int{2, 0}
+	return file_proto_proto2type_options_proto_rawDescGZIP(), []int{2, 0}
 }
 
 func (x *IndexDef_IndexPart) GetColumn() string {
@@ -1550,14 +1622,14 @@ func (x *IndexDef_IndexPart) GetDesc() bool {
 	return false
 }
 
-var file_proto2type_options_proto_extTypes = []protoimpl.ExtensionInfo{
+var file_proto_proto2type_options_proto_extTypes = []protoimpl.ExtensionInfo{
 	{
 		ExtendedType:  (*descriptorpb.MessageOptions)(nil),
 		ExtensionType: (*MessageOptions)(nil),
 		Field:         1307,
 		Name:          "proto2type.message",
 		Tag:           "bytes,1307,opt,name=message",
-		Filename:      "proto2type/options.proto",
+		Filename:      "proto/proto2type/options.proto",
 	},
 	{
 		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
@@ -1565,31 +1637,31 @@ var file_proto2type_options_proto_extTypes = []protoimpl.ExtensionInfo{
 		Field:         1307,
 		Name:          "proto2type.field",
 		Tag:           "bytes,1307,opt,name=field",
-		Filename:      "proto2type/options.proto",
+		Filename:      "proto/proto2type/options.proto",
 	},
 }
 
 // Extension fields to descriptorpb.MessageOptions.
 var (
 	// optional proto2type.MessageOptions message = 1307;
-	E_Message = &file_proto2type_options_proto_extTypes[0]
+	E_Message = &file_proto_proto2type_options_proto_extTypes[0]
 )
 
 // Extension fields to descriptorpb.FieldOptions.
 var (
 	// optional proto2type.FieldOptions field = 1307;
-	E_Field = &file_proto2type_options_proto_extTypes[1]
+	E_Field = &file_proto_proto2type_options_proto_extTypes[1]
 )
 
-var File_proto2type_options_proto protoreflect.FileDescriptor
+var File_proto_proto2type_options_proto protoreflect.FileDescriptor
 
-const file_proto2type_options_proto_rawDesc = "" +
+const file_proto_proto2type_options_proto_rawDesc = "" +
 	"\n" +
-	"\x18proto2type/options.proto\x12\n" +
+	"\x1eproto/proto2type/options.proto\x12\n" +
 	"proto2type\x1a google/protobuf/descriptor.proto\"T\n" +
 	"\x0eMessageOptions\x12\x12\n" +
 	"\x04skip\x18\x01 \x01(\bR\x04skip\x12.\n" +
-	"\x05table\x18\x02 \x01(\v2\x18.proto2type.TableOptionsR\x05table\"\xd0\x0e\n" +
+	"\x05table\x18\x02 \x01(\v2\x18.proto2type.TableOptionsR\x05table\"\xa5\x12\n" +
 	"\fTableOptions\x12\x1d\n" +
 	"\n" +
 	"table_name\x18\x01 \x01(\tR\ttableName\x12%\n" +
@@ -1631,10 +1703,21 @@ const file_proto2type_options_proto_rawDesc = "" +
 	"\x18auto_partition_time_unit\x18$ \x01(\tR\x15autoPartitionTimeUnit\x127\n" +
 	"\x18group_commit_interval_ms\x18% \x01(\x05R\x15groupCommitIntervalMs\x12+\n" +
 	"\x11compaction_policy\x18& \x01(\tR\x10compactionPolicy\x123\n" +
-	"\x13light_schema_change\x18' \x01(\bH\x02R\x11lightSchemaChange\x88\x01\x01B\x17\n" +
+	"\x13light_schema_change\x18' \x01(\bH\x02R\x11lightSchemaChange\x88\x01\x01\x12(\n" +
+	"\x10store_row_column\x18( \x01(\bR\x0estoreRowColumn\x12*\n" +
+	"\x11row_store_columns\x18) \x03(\tR\x0frowStoreColumns\x12\x1f\n" +
+	"\vcluster_key\x18* \x03(\tR\n" +
+	"clusterKey\x12\x1f\n" +
+	"\vbucket_tier\x18+ \x01(\tR\n" +
+	"bucketTier\x12_\n" +
+	"*dynamic_partition_create_history_partition\x18, \x01(\bH\x03R&dynamicPartitionCreateHistoryPartition\x88\x01\x01\x12T\n" +
+	"'dynamic_partition_history_partition_num\x18- \x01(\x05R#dynamicPartitionHistoryPartitionNum\x120\n" +
+	"\x14disable_group_commit\x18. \x01(\bR\x12disableGroupCommit\x12#\n" +
+	"\rann_quantizer\x18/ \x01(\tR\fannQuantizerB\x17\n" +
 	"\x15_singleton_check_nameB\x17\n" +
 	"\x15_singleton_check_exprB\x16\n" +
-	"\x14_light_schema_change\"\xc8\x02\n" +
+	"\x14_light_schema_changeB-\n" +
+	"+_dynamic_partition_create_history_partition\"\xc8\x02\n" +
 	"\bIndexDef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\acolumns\x18\x02 \x03(\tR\acolumns\x12\x16\n" +
@@ -1750,20 +1833,20 @@ const file_proto2type_options_proto_rawDesc = "" +
 	" \x01(\v2\x18.proto2type.FieldOptionsR\x05fieldB2Z0github.com/protocgen/proto2type/proto/proto2typeb\x06proto3"
 
 var (
-	file_proto2type_options_proto_rawDescOnce sync.Once
-	file_proto2type_options_proto_rawDescData []byte
+	file_proto_proto2type_options_proto_rawDescOnce sync.Once
+	file_proto_proto2type_options_proto_rawDescData []byte
 )
 
-func file_proto2type_options_proto_rawDescGZIP() []byte {
-	file_proto2type_options_proto_rawDescOnce.Do(func() {
-		file_proto2type_options_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto2type_options_proto_rawDesc), len(file_proto2type_options_proto_rawDesc)))
+func file_proto_proto2type_options_proto_rawDescGZIP() []byte {
+	file_proto_proto2type_options_proto_rawDescOnce.Do(func() {
+		file_proto_proto2type_options_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_proto2type_options_proto_rawDesc), len(file_proto_proto2type_options_proto_rawDesc)))
 	})
-	return file_proto2type_options_proto_rawDescData
+	return file_proto_proto2type_options_proto_rawDescData
 }
 
-var file_proto2type_options_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto2type_options_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
-var file_proto2type_options_proto_goTypes = []any{
+var file_proto_proto2type_options_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_proto2type_options_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_proto_proto2type_options_proto_goTypes = []any{
 	(DataClassification)(0),             // 0: proto2type.DataClassification
 	(RlsDimension)(0),                   // 1: proto2type.RlsDimension
 	(OptionalBool)(0),                   // 2: proto2type.OptionalBool
@@ -1781,7 +1864,7 @@ var file_proto2type_options_proto_goTypes = []any{
 	(*descriptorpb.MessageOptions)(nil), // 14: google.protobuf.MessageOptions
 	(*descriptorpb.FieldOptions)(nil),   // 15: google.protobuf.FieldOptions
 }
-var file_proto2type_options_proto_depIdxs = []int32{
+var file_proto_proto2type_options_proto_depIdxs = []int32{
 	4,  // 0: proto2type.MessageOptions.table:type_name -> proto2type.TableOptions
 	5,  // 1: proto2type.TableOptions.indexes:type_name -> proto2type.IndexDef
 	7,  // 2: proto2type.TableOptions.checks:type_name -> proto2type.CheckDef
@@ -1808,30 +1891,30 @@ var file_proto2type_options_proto_depIdxs = []int32{
 	0,  // [0:15] is the sub-list for field type_name
 }
 
-func init() { file_proto2type_options_proto_init() }
-func file_proto2type_options_proto_init() {
-	if File_proto2type_options_proto != nil {
+func init() { file_proto_proto2type_options_proto_init() }
+func file_proto_proto2type_options_proto_init() {
+	if File_proto_proto2type_options_proto != nil {
 		return
 	}
-	file_proto2type_options_proto_msgTypes[1].OneofWrappers = []any{}
-	file_proto2type_options_proto_msgTypes[7].OneofWrappers = []any{}
+	file_proto_proto2type_options_proto_msgTypes[1].OneofWrappers = []any{}
+	file_proto_proto2type_options_proto_msgTypes[7].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto2type_options_proto_rawDesc), len(file_proto2type_options_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_proto2type_options_proto_rawDesc), len(file_proto_proto2type_options_proto_rawDesc)),
 			NumEnums:      3,
 			NumMessages:   11,
 			NumExtensions: 2,
 			NumServices:   0,
 		},
-		GoTypes:           file_proto2type_options_proto_goTypes,
-		DependencyIndexes: file_proto2type_options_proto_depIdxs,
-		EnumInfos:         file_proto2type_options_proto_enumTypes,
-		MessageInfos:      file_proto2type_options_proto_msgTypes,
-		ExtensionInfos:    file_proto2type_options_proto_extTypes,
+		GoTypes:           file_proto_proto2type_options_proto_goTypes,
+		DependencyIndexes: file_proto_proto2type_options_proto_depIdxs,
+		EnumInfos:         file_proto_proto2type_options_proto_enumTypes,
+		MessageInfos:      file_proto_proto2type_options_proto_msgTypes,
+		ExtensionInfos:    file_proto_proto2type_options_proto_extTypes,
 	}.Build()
-	File_proto2type_options_proto = out.File
-	file_proto2type_options_proto_goTypes = nil
-	file_proto2type_options_proto_depIdxs = nil
+	File_proto_proto2type_options_proto = out.File
+	file_proto_proto2type_options_proto_goTypes = nil
+	file_proto_proto2type_options_proto_depIdxs = nil
 }

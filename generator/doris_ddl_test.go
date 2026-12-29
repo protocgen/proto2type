@@ -347,7 +347,6 @@ func TestRuntimeVsPlugin_StarRocksAndDorisParity(t *testing.T) {
 				"\"dynamic_partition.start\" = \"-365\"",
 				"\"dynamic_partition.end\" = \"7\"",
 				"\"dynamic_partition.prefix\" = \"p\"",
-				"\"dynamic_partition.buckets\" = \"3\"",
 			},
 		},
 		{
@@ -1030,7 +1029,6 @@ func TestGlobalPlatformDorisDDL_CandelaLLMSpans(t *testing.T) {
 				`"dynamic_partition.start" = "-365"`,
 				`"dynamic_partition.end" = "7"`,
 				`"dynamic_partition.prefix" = "p"`,
-				`"dynamic_partition.buckets" = "3"`,
 			}
 			for _, want := range wantSnippets {
 				if !strings.Contains(dorisSQL, want) {
@@ -1054,7 +1052,6 @@ func TestGlobalPlatformDorisDDL_CandelaLLMSpans(t *testing.T) {
 				`"dynamic_partition.start" = "-365"`,
 				`"dynamic_partition.end" = "7"`,
 				`"dynamic_partition.prefix" = "p"`,
-				`"dynamic_partition.buckets" = "3"`,
 				`sync_tier = "INTERNAL_ONLY"`,
 			} {
 				if !strings.Contains(dorisHCL, wantHCL) {
@@ -2466,7 +2463,7 @@ func TestDorisAutoPartitionAndTableProps_Native1307AndWire50201(t *testing.T) {
 		}
 	}
 
-	// TENANT default group_commit_interval_ms = 200 and explicit override.
+	// TENANT default group_commit_interval_ms = 2000 and explicit override.
 	tenantDesc := DorisTableDescriptor{
 		TableName:        "tenant_events",
 		DatabaseScope:    "TENANT",
@@ -2474,11 +2471,11 @@ func TestDorisAutoPartitionAndTableProps_Native1307AndWire50201(t *testing.T) {
 		UniqueKeyColumns: []string{"id"},
 		Columns:          []DorisColumnDescriptor{{ColumnName: "id", DorisType: "VARCHAR(64)", Nullable: false, IsUniqueKey: true}},
 	}
-	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "200"`) {
-		t.Errorf("expected TENANT default group_commit_interval_ms=200:\n%s", got)
+	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "2000"`) {
+		t.Errorf("expected TENANT default group_commit_interval_ms=2000:\n%s", got)
 	}
 	tenantDesc.GroupCommitIntervalMs = 500
-	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "500"`) || strings.Contains(got, `"200"`) {
+	if got := tenantDesc.BuildDorisCreateTableSQL("acme", 4); !strings.Contains(got, `"group_commit_interval_ms" = "500"`) || strings.Contains(got, `"2000"`) {
 		t.Errorf("expected TENANT override group_commit_interval_ms=500:\n%s", got)
 	}
 
