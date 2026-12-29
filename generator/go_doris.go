@@ -357,6 +357,10 @@ func dorisSharedRuntimeSymbolOwnersWithMap(hasDateHelpers, hasMapColumns bool) m
 		"isValidDorisCompactionPolicy",
 		"isValidDorisBucketTier",
 		"isValidDorisAnnQuantizer",
+		"isValidDorisNgramBfGramSize",
+		"isValidDorisNgramBfBfSize",
+		"resolveDorisNgramBfGramSize",
+		"resolveDorisNgramBfBfSize",
 		"tenantDorisBucketPlaceholder",
 		"parseDorisAutoPartitionSpec",
 		"effectiveDorisGroupCommitIntervalMs",
@@ -533,6 +537,12 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 	}
 	if !isValidAnnQuantizer(meta.AnnQuantizer) {
 		return fmt.Errorf("message %s: unsupported ann_quantizer %q (must be flat, sq8, sq4, or pq)", fullName, meta.AnnQuantizer)
+	}
+	if !isValidNgramBfGramSize(meta.NgramBfGramSize) {
+		return fmt.Errorf("message %s: unsupported ngram_bf_gram_size %d (must be 0 or 1..255)", fullName, meta.NgramBfGramSize)
+	}
+	if !isValidNgramBfBfSize(meta.NgramBfBfSize) {
+		return fmt.Errorf("message %s: unsupported ngram_bf_bf_size %d (must be 0 or 64..65535)", fullName, meta.NgramBfBfSize)
 	}
 	if len(meta.RowStoreColumns) > 0 && !meta.StoreRowColumn {
 		return fmt.Errorf("message %s: row_store_columns requires store_row_column = true", fullName)
@@ -1151,6 +1161,8 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		DynamicPartitionHistoryPartitionNum:    meta.DynamicPartitionHistoryPartitionNum,
 		DisableGroupCommit:                     meta.DisableGroupCommit,
 		AnnQuantizer:                           strings.ToLower(strings.TrimSpace(meta.AnnQuantizer)),
+		NgramBfGramSize:                        meta.NgramBfGramSize,
+		NgramBfBfSize:                          meta.NgramBfBfSize,
 		Comment:                                tableComment,
 		Domain:                                 meta.Domain,
 		Tags:                                   append([]string(nil), meta.Tags...),
@@ -2512,6 +2524,8 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tDynamicPartitionHistoryPartitionNum    int32")
 	g.P("\tDisableGroupCommit                     bool")
 	g.P("\tAnnQuantizer                           string")
+	g.P("\tNgramBfGramSize                        int32")
+	g.P("\tNgramBfBfSize                          int32")
 	g.P("\tEnableMoW                              bool")
 	g.P("\tComment                  string")
 	g.P("\tDomain                   string")
@@ -2727,6 +2741,32 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tdefault:")
 	g.P("\t\treturn false")
 	g.P("\t}")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisNgramBfGramSize(v int32) bool {")
+	g.P("\treturn v == 0 || (v >= 1 && v <= 255)")
+	g.P("}")
+	g.P()
+
+	g.P("func isValidDorisNgramBfBfSize(v int32) bool {")
+	g.P("\treturn v == 0 || (v >= 64 && v <= 65535)")
+	g.P("}")
+	g.P()
+
+	g.P("func resolveDorisNgramBfGramSize(v int32) int32 {")
+	g.P("\tif v <= 0 {")
+	g.P("\t\treturn 3")
+	g.P("\t}")
+	g.P("\treturn v")
+	g.P("}")
+	g.P()
+
+	g.P("func resolveDorisNgramBfBfSize(v int32) int32 {")
+	g.P("\tif v <= 0 {")
+	g.P("\t\treturn 1024")
+	g.P("\t}")
+	g.P("\treturn v")
 	g.P("}")
 	g.P()
 
@@ -2966,7 +3006,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif t.DynamicPartitionHistoryPartitionNum < 0 {")
 	g.P("\t\treturn false")
 	g.P("\t}")
-	g.P("\tif !isValidDorisBucketTier(t.BucketTier) || !isValidDorisAnnQuantizer(t.AnnQuantizer) {")
+	g.P("\tif !isValidDorisBucketTier(t.BucketTier) || !isValidDorisAnnQuantizer(t.AnnQuantizer) || !isValidDorisNgramBfGramSize(t.NgramBfGramSize) || !isValidDorisNgramBfBfSize(t.NgramBfBfSize) {")
 	g.P("\t\treturn false")
 	g.P("\t}")
 	g.P("\tif t.DynamicPartitionHistoryPartitionNum > 0 && (t.DynamicPartitionCreateHistoryPartition == nil || !*t.DynamicPartitionCreateHistoryPartition) {")
@@ -3678,7 +3718,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tfor _, ngCol := range ngramCols {")
-	g.P("\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES (\"gram_size\" = \"3\", \"bf_size\" = \"1024\")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))")
+	g.P("\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES (\"gram_size\" = \"%d\", \"bf_size\" = \"%d\")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveDorisNgramBfGramSize(t.NgramBfGramSize), resolveDorisNgramBfBfSize(t.NgramBfBfSize)))")
 	g.P("\t}")
 	g.P("\tif len(uks) == 0 {")
 	g.P("\t\tif embDim, ok := resolveDorisEmbeddingDimension(t); ok {")
@@ -4025,7 +4065,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tfor _, ngCol := range ngramCols {")
-	g.P("\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF (\"gram_num\" = \"3\", \"bloom_filter_fpp\" = \"0.05\")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))")
+	g.P("\t\tbodyLines = append(bodyLines, ", fmtSprintf, "(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF (\"gram_num\" = \"%d\", \"bloom_filter_fpp\" = \"0.05\")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveDorisNgramBfGramSize(t.NgramBfGramSize)))")
 	g.P("\t}")
 	g.P("\tif len(uks) == 0 {")
 	g.P("\t\tif embDim, ok := resolveDorisEmbeddingDimension(t); ok {")
@@ -6976,6 +7016,12 @@ func emitDorisTableCode(g *protogen.GeneratedFile, tbl *dorisTableIR) {
 	}
 	if d.AnnQuantizer != "" {
 		g.P("\t\tAnnQuantizer:             ", fmt.Sprintf("%q", d.AnnQuantizer), ",")
+	}
+	if d.NgramBfGramSize != 0 {
+		g.P("\t\tNgramBfGramSize:          ", d.NgramBfGramSize, ",")
+	}
+	if d.NgramBfBfSize != 0 {
+		g.P("\t\tNgramBfBfSize:            ", d.NgramBfBfSize, ",")
 	}
 	if d.Comment != "" {
 		g.P("\t\tComment:                  ", fmt.Sprintf("%q", d.Comment), ",")

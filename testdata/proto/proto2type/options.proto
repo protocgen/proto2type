@@ -113,6 +113,10 @@ message TableOptions {
   bool disable_group_commit = 46;
   // Doris 4.2 ANN vector index quantizer (e.g., "flat", "sq8", "sq4", "pq").
   string ann_quantizer = 47;
+  // Doris NGRAM_BF / StarRocks NGRAMBF n-gram length (1..255; default 3 when 0/unset).
+  int32 ngram_bf_gram_size = 48;
+  // Doris NGRAM_BF bloom filter size in bytes (64..65535; default 1024 when 0/unset; Doris-only).
+  int32 ngram_bf_bf_size = 49;
 }
 
 // IndexDef defines a single or composite relational index on a table.

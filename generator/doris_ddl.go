@@ -149,6 +149,8 @@ type DorisTableDescriptor struct {
 	DynamicPartitionHistoryPartitionNum    int32
 	DisableGroupCommit                     bool
 	AnnQuantizer                           string
+	NgramBfGramSize                        int32
+	NgramBfBfSize                          int32
 	EnableMoW                              bool
 	Comment                                string
 	Domain                                 string
@@ -659,6 +661,12 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 	if !isValidAnnQuantizer(t.AnnQuantizer) {
 		return false
 	}
+	if !isValidNgramBfGramSize(t.NgramBfGramSize) {
+		return false
+	}
+	if !isValidNgramBfBfSize(t.NgramBfBfSize) {
+		return false
+	}
 	if t.DynamicPartitionHistoryPartitionNum > 0 && (t.DynamicPartitionCreateHistoryPartition == nil || !*t.DynamicPartitionCreateHistoryPartition) {
 		return false
 	}
@@ -1101,7 +1109,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		}
 	}
 	for _, ngCol := range ngramCols {
-		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES ("gram_size" = "3", "bf_size" = "1024")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))
+		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES ("gram_size" = "%d", "bf_size" = "%d")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveNgramBfGramSize(t.NgramBfGramSize), resolveNgramBfBfSize(t.NgramBfBfSize)))
 	}
 	if len(uks) == 0 {
 		if embDim, ok := resolveDorisEmbeddingDimension(t); ok {
@@ -1487,7 +1495,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		}
 	}
 	for _, ngCol := range ngramCols {
-		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF ("gram_num" = "3", "bloom_filter_fpp" = "0.05")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))
+		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF ("gram_num" = "%d", "bloom_filter_fpp" = "0.05")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveNgramBfGramSize(t.NgramBfGramSize)))
 	}
 	if len(uks) == 0 {
 		if embDim, ok := resolveDorisEmbeddingDimension(t); ok {

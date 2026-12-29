@@ -141,6 +141,8 @@ message EligibilityCriterionResult {
 | `domain` | `32` | `string` | Business or clinical domain for data catalog discovery (also decoded from legacy ext `50201` field `30`) |
 | `tags` | `33` | `repeated string` | Catalog governance tags attached to the table (also decoded from legacy ext `50201` field `31`) |
 | `semantic_relations` | `34` | `repeated string` | Logical table-level semantic relation specs (also decoded from legacy ext `50201` field `32`) |
+| `ngram_bf_gram_size` | `48` | `int32` | Doris `NGRAM_BF` / StarRocks `NGRAMBF` n-gram length (`1..255`; default `3` when `0`/unset; legacy ext `50201` field `41`) |
+| `ngram_bf_bf_size` | `49` | `int32` | Doris `NGRAM_BF` bloom filter size in bytes (`64..65535`; default `1024` when `0`/unset; Doris-only; legacy ext `50201` field `42`) |
 
 ### `ColumnOptions` Reference (`(proto2type.field).column`)
 
