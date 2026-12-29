@@ -124,6 +124,8 @@ type DorisTableMetaIR struct {
 	DynamicPartitionHistoryPartitionNum    int32
 	DisableGroupCommit                     bool
 	AnnQuantizer                           string
+	NgramBfGramSize                        int32
+	NgramBfBfSize                          int32
 	Domain                                 string
 	Tags                                   []string
 	SemanticRelations                      []string
@@ -179,6 +181,8 @@ func (m *DorisTableMetaIR) isEmpty() bool {
 		m.DynamicPartitionHistoryPartitionNum == 0 &&
 		!m.DisableGroupCommit &&
 		m.AnnQuantizer == "" &&
+		m.NgramBfGramSize == 0 &&
+		m.NgramBfBfSize == 0 &&
 		m.Domain == "" &&
 		len(m.Tags) == 0 &&
 		len(m.SemanticRelations) == 0
@@ -224,7 +228,9 @@ func (m *DorisTableMetaIR) hasDorisSpecificFields() bool {
 		m.DynamicPartitionCreateHistoryPartition != nil ||
 		m.DynamicPartitionHistoryPartitionNum != 0 ||
 		m.DisableGroupCommit ||
-		m.AnnQuantizer != ""
+		m.AnnQuantizer != "" ||
+		m.NgramBfGramSize != 0 ||
+		m.NgramBfBfSize != 0
 }
 
 // DorisColumnMetaIR holds Apache Doris 4.x, Apache Iceberg, and PostgreSQL column-level
@@ -446,6 +452,28 @@ func isValidAnnQuantizer(s string) bool {
 	default:
 		return false
 	}
+}
+
+func isValidNgramBfGramSize(v int32) bool {
+	return v == 0 || (v >= 1 && v <= 255)
+}
+
+func isValidNgramBfBfSize(v int32) bool {
+	return v == 0 || (v >= 64 && v <= 65535)
+}
+
+func resolveNgramBfGramSize(v int32) int32 {
+	if v <= 0 {
+		return 3
+	}
+	return v
+}
+
+func resolveNgramBfBfSize(v int32) int32 {
+	if v <= 0 {
+		return 1024
+	}
+	return v
 }
 
 func cloneBoolPtr(p *bool) *bool {
@@ -978,6 +1006,12 @@ func mergeTableMeta(dst, src *DorisTableMetaIR) {
 	if dst.AnnQuantizer == "" && src.AnnQuantizer != "" {
 		dst.AnnQuantizer = src.AnnQuantizer
 	}
+	if dst.NgramBfGramSize == 0 && src.NgramBfGramSize != 0 {
+		dst.NgramBfGramSize = src.NgramBfGramSize
+	}
+	if dst.NgramBfBfSize == 0 && src.NgramBfBfSize != 0 {
+		dst.NgramBfBfSize = src.NgramBfBfSize
+	}
 	if dst.Domain == "" && src.Domain != "" {
 		dst.Domain = src.Domain
 	}
@@ -1144,6 +1178,8 @@ func extractDorisTableMeta(msg *protogen.Message) *DorisTableMetaIR {
 			DynamicPartitionHistoryPartitionNum:    t.GetDynamicPartitionHistoryPartitionNum(),
 			DisableGroupCommit:                     t.GetDisableGroupCommit(),
 			AnnQuantizer:                           strings.TrimSpace(t.GetAnnQuantizer()),
+			NgramBfGramSize:                        t.GetNgramBfGramSize(),
+			NgramBfBfSize:                          t.GetNgramBfBfSize(),
 			Domain:                                 strings.TrimSpace(t.GetDomain()),
 			Tags:                                   mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetTags())),
 			SemanticRelations:                      mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetSemanticRelations())),
@@ -2204,7 +2240,7 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 41: // repeated string row_store_columns = 41 (TableOptions 1307)
+		case 41: // repeated string row_store_columns = 41 (1307) OR int32 ngram_bf_gram_size = 41 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if s := strings.TrimSpace(string(v)); s != "" {
@@ -2213,12 +2249,28 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.NgramBfGramSize = val
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 42: // repeated string cluster_key = 42 (TableOptions 1307)
+		case 42: // repeated string cluster_key = 42 (1307) OR int32 ngram_bf_bf_size = 42 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if s := strings.TrimSpace(string(v)); s != "" {
 						dst.ClusterKey = mergeUniqueStrings(dst.ClusterKey, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.NgramBfBfSize = val
 					}
 					b = b[m:]
 					continue
@@ -2263,6 +2315,26 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.AnnQuantizer = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 48: // int32 ngram_bf_gram_size = 48 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.NgramBfGramSize = val
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 49: // int32 ngram_bf_bf_size = 49 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.NgramBfBfSize = val
+					}
 					b = b[m:]
 					continue
 				}

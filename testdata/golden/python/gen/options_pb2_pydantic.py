@@ -188,6 +188,8 @@ metadata on a message. Wire-compatible with legacy table metadata extension 5020
     dynamic_partition_history_partition_num: int = Field(default=0, description='Explicit dynamic_partition.history_partition_num count (> 0).')
     disable_group_commit: bool = Field(default=False, description='Omit group_commit_interval_ms property even for TENANT scope (e.g., deterministic Stream Load tables).')
     ann_quantizer: str = Field(default='', description='Doris 4.2 ANN vector index quantizer (e.g., \"flat\", \"sq8\", \"sq4\", \"pq\").')
+    ngram_bf_gram_size: int = Field(default=0, description='Doris NGRAM_BF / StarRocks NGRAMBF n-gram length (1..255; default 3 when 0/unset).')
+    ngram_bf_bf_size: int = Field(default=0, description='Doris NGRAM_BF bloom filter size in bytes (64..65535; default 1024 when 0/unset; Doris-only).')
 
 
 def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: list[str]) -> None:
@@ -288,6 +290,10 @@ def apply_field_mask_table_options(dst: TableOptions, src: TableOptions, paths: 
             dst.disable_group_commit = src.disable_group_commit
         elif path == "ann_quantizer":
             dst.ann_quantizer = src.ann_quantizer
+        elif path == "ngram_bf_gram_size":
+            dst.ngram_bf_gram_size = src.ngram_bf_gram_size
+        elif path == "ngram_bf_bf_size":
+            dst.ngram_bf_bf_size = src.ngram_bf_bf_size
 
 class MessageOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True)

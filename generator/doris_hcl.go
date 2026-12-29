@@ -425,8 +425,8 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		fmt.Fprintf(&b, "    columns = [column.%s]\n", ngCol)
 		b.WriteString("    using = \"NGRAM_BF\"\n")
 		b.WriteString("    properties = {\n")
-		b.WriteString("      gram_size = \"3\"\n")
-		b.WriteString("      bf_size = \"1024\"\n")
+		fmt.Fprintf(&b, "      gram_size = \"%d\"\n", resolveNgramBfGramSize(t.NgramBfGramSize))
+		fmt.Fprintf(&b, "      bf_size = \"%d\"\n", resolveNgramBfBfSize(t.NgramBfBfSize))
 		b.WriteString("    }\n")
 		b.WriteString("  }\n")
 	}
@@ -806,7 +806,7 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 		fmt.Fprintf(&b, "    columns = [column.%s]\n", ngCol)
 		b.WriteString("    using = \"NGRAMBF\"\n")
 		b.WriteString("    properties = {\n")
-		b.WriteString("      gram_num = \"3\"\n")
+		fmt.Fprintf(&b, "      gram_num = \"%d\"\n", resolveNgramBfGramSize(t.NgramBfGramSize))
 		b.WriteString("      bloom_filter_fpp = \"0.05\"\n")
 		b.WriteString("    }\n")
 		b.WriteString("  }\n")
@@ -1714,6 +1714,32 @@ func applyDorisAtlasSubBlock(
 			if strings.ToUpper(idxDesc.Using) == "NGRAMBF" {
 				*isStarRocksDialect = true
 			}
+			if gStr, hasG := idxDesc.Properties["gram_size"]; hasG {
+				g64, gErr := strconv.ParseInt(strings.TrimSpace(gStr), 10, 32)
+				if gErr != nil || g64 < 1 || g64 > 255 {
+					return fmt.Errorf("index %q: invalid gram_size %q (must be 1..255)", idxName, gStr)
+				}
+				if g64 != 3 {
+					desc.NgramBfGramSize = int32(g64)
+				}
+			} else if gStr, hasG := idxDesc.Properties["gram_num"]; hasG {
+				g64, gErr := strconv.ParseInt(strings.TrimSpace(gStr), 10, 32)
+				if gErr != nil || g64 < 1 || g64 > 255 {
+					return fmt.Errorf("index %q: invalid gram_num %q (must be 1..255)", idxName, gStr)
+				}
+				if g64 != 3 {
+					desc.NgramBfGramSize = int32(g64)
+				}
+			}
+			if bfStr, hasBF := idxDesc.Properties["bf_size"]; hasBF {
+				bf64, bfErr := strconv.ParseInt(strings.TrimSpace(bfStr), 10, 32)
+				if bfErr != nil || bf64 < 64 || bf64 > 65535 {
+					return fmt.Errorf("index %q: invalid bf_size %q (must be 64..65535)", idxName, bfStr)
+				}
+				if bf64 != 1024 {
+					desc.NgramBfBfSize = int32(bf64)
+				}
+			}
 			desc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))
 		case "ANN", "VECTOR":
 			if strings.ToUpper(idxDesc.Using) == "VECTOR" {
@@ -2454,8 +2480,8 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    columns = [column.%s]\\n\", ngCol))")
 	g.P("\t\tb.WriteString(\"    using = \\\"NGRAM_BF\\\"\\n\")")
 	g.P("\t\tb.WriteString(\"    properties = {\\n\")")
-	g.P("\t\tb.WriteString(\"      gram_size = \\\"3\\\"\\n\")")
-	g.P("\t\tb.WriteString(\"      bf_size = \\\"1024\\\"\\n\")")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"      gram_size = \\\"%d\\\"\\n\", resolveDorisNgramBfGramSize(t.NgramBfGramSize)))")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"      bf_size = \\\"%d\\\"\\n\", resolveDorisNgramBfBfSize(t.NgramBfBfSize)))")
 	g.P("\t\tb.WriteString(\"    }\\n\")")
 	g.P("\t\tb.WriteString(\"  }\\n\")")
 	g.P("\t}")
@@ -2815,7 +2841,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    columns = [column.%s]\\n\", ngCol))")
 	g.P("\t\tb.WriteString(\"    using = \\\"NGRAMBF\\\"\\n\")")
 	g.P("\t\tb.WriteString(\"    properties = {\\n\")")
-	g.P("\t\tb.WriteString(\"      gram_num = \\\"3\\\"\\n\")")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"      gram_num = \\\"%d\\\"\\n\", resolveDorisNgramBfGramSize(t.NgramBfGramSize)))")
 	g.P("\t\tb.WriteString(\"      bloom_filter_fpp = \\\"0.05\\\"\\n\")")
 	g.P("\t\tb.WriteString(\"    }\\n\")")
 	g.P("\t\tb.WriteString(\"  }\\n\")")
@@ -3707,6 +3733,32 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tcase \"NGRAM_BF\", \"NGRAMBF\":")
 	g.P("\t\t\tif ", stringsToUpper, "(idxDesc.Using) == \"NGRAMBF\" {")
 	g.P("\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif gStr, hasG := idxDesc.Properties[\"gram_size\"]; hasG {")
+	g.P("\t\t\t\tg64, gErr := ", strconvParseInt, "(", stringsTrimSpace, "(gStr), 10, 32)")
+	g.P("\t\t\t\tif gErr != nil || g64 < 1 || g64 > 255 {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"index %q: invalid gram_size %q (must be 1..255)\", idxName, gStr)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif g64 != 3 {")
+	g.P("\t\t\t\t\tdesc.NgramBfGramSize = int32(g64)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t} else if gStr, hasG := idxDesc.Properties[\"gram_num\"]; hasG {")
+	g.P("\t\t\t\tg64, gErr := ", strconvParseInt, "(", stringsTrimSpace, "(gStr), 10, 32)")
+	g.P("\t\t\t\tif gErr != nil || g64 < 1 || g64 > 255 {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"index %q: invalid gram_num %q (must be 1..255)\", idxName, gStr)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif g64 != 3 {")
+	g.P("\t\t\t\t\tdesc.NgramBfGramSize = int32(g64)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t}")
+	g.P("\t\t\tif bfStr, hasBF := idxDesc.Properties[\"bf_size\"]; hasBF {")
+	g.P("\t\t\t\tbf64, bfErr := ", strconvParseInt, "(", stringsTrimSpace, "(bfStr), 10, 32)")
+	g.P("\t\t\t\tif bfErr != nil || bf64 < 64 || bf64 > 65535 {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"index %q: invalid bf_size %q (must be 64..65535)\", idxName, bfStr)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tif bf64 != 1024 {")
+	g.P("\t\t\t\t\tdesc.NgramBfBfSize = int32(bf64)")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\t\tdesc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))")
 	g.P("\t\tcase \"ANN\", \"VECTOR\":")

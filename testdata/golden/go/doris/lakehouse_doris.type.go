@@ -721,6 +721,8 @@ type DorisTableDescriptor struct {
 	DynamicPartitionHistoryPartitionNum    int32
 	DisableGroupCommit                     bool
 	AnnQuantizer                           string
+	NgramBfGramSize                        int32
+	NgramBfBfSize                          int32
 	EnableMoW                              bool
 	Comment                                string
 	Domain                                 string
@@ -927,6 +929,28 @@ func isValidDorisAnnQuantizer(s string) bool {
 	default:
 		return false
 	}
+}
+
+func isValidDorisNgramBfGramSize(v int32) bool {
+	return v == 0 || (v >= 1 && v <= 255)
+}
+
+func isValidDorisNgramBfBfSize(v int32) bool {
+	return v == 0 || (v >= 64 && v <= 65535)
+}
+
+func resolveDorisNgramBfGramSize(v int32) int32 {
+	if v <= 0 {
+		return 3
+	}
+	return v
+}
+
+func resolveDorisNgramBfBfSize(v int32) int32 {
+	if v <= 0 {
+		return 1024
+	}
+	return v
 }
 
 func tenantDorisBucketPlaceholder(tier string) string {
@@ -1156,7 +1180,7 @@ func validateDorisDescriptor(t DorisTableDescriptor) bool {
 	if t.DynamicPartitionHistoryPartitionNum < 0 {
 		return false
 	}
-	if !isValidDorisBucketTier(t.BucketTier) || !isValidDorisAnnQuantizer(t.AnnQuantizer) {
+	if !isValidDorisBucketTier(t.BucketTier) || !isValidDorisAnnQuantizer(t.AnnQuantizer) || !isValidDorisNgramBfGramSize(t.NgramBfGramSize) || !isValidDorisNgramBfBfSize(t.NgramBfBfSize) {
 		return false
 	}
 	if t.DynamicPartitionHistoryPartitionNum > 0 && (t.DynamicPartitionCreateHistoryPartition == nil || !*t.DynamicPartitionCreateHistoryPartition) {
@@ -1858,7 +1882,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		}
 	}
 	for _, ngCol := range ngramCols {
-		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES ("gram_size" = "3", "bf_size" = "1024")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))
+		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAM_BF PROPERTIES ("gram_size" = "%d", "bf_size" = "%d")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveDorisNgramBfGramSize(t.NgramBfGramSize), resolveDorisNgramBfBfSize(t.NgramBfBfSize)))
 	}
 	if len(uks) == 0 {
 		if embDim, ok := resolveDorisEmbeddingDimension(t); ok {
@@ -2203,7 +2227,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 		}
 	}
 	for _, ngCol := range ngramCols {
-		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF ("gram_num" = "3", "bloom_filter_fpp" = "0.05")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol)))
+		bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_ngram_%s_%s (%s) USING NGRAMBF ("gram_num" = "%d", "bloom_filter_fpp" = "0.05")`, t.TableName, ngCol, formatDorisDDLColumnIdent(ngCol), resolveDorisNgramBfGramSize(t.NgramBfGramSize)))
 	}
 	if len(uks) == 0 {
 		if embDim, ok := resolveDorisEmbeddingDimension(t); ok {
@@ -2764,8 +2788,8 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		b.WriteString(fmt.Sprintf("    columns = [column.%s]\n", ngCol))
 		b.WriteString("    using = \"NGRAM_BF\"\n")
 		b.WriteString("    properties = {\n")
-		b.WriteString("      gram_size = \"3\"\n")
-		b.WriteString("      bf_size = \"1024\"\n")
+		b.WriteString(fmt.Sprintf("      gram_size = \"%d\"\n", resolveDorisNgramBfGramSize(t.NgramBfGramSize)))
+		b.WriteString(fmt.Sprintf("      bf_size = \"%d\"\n", resolveDorisNgramBfBfSize(t.NgramBfBfSize)))
 		b.WriteString("    }\n")
 		b.WriteString("  }\n")
 	}
@@ -3124,7 +3148,7 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 		b.WriteString(fmt.Sprintf("    columns = [column.%s]\n", ngCol))
 		b.WriteString("    using = \"NGRAMBF\"\n")
 		b.WriteString("    properties = {\n")
-		b.WriteString("      gram_num = \"3\"\n")
+		b.WriteString(fmt.Sprintf("      gram_num = \"%d\"\n", resolveDorisNgramBfGramSize(t.NgramBfGramSize)))
 		b.WriteString("      bloom_filter_fpp = \"0.05\"\n")
 		b.WriteString("    }\n")
 		b.WriteString("  }\n")
@@ -4003,6 +4027,32 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 		case "NGRAM_BF", "NGRAMBF":
 			if strings.ToUpper(idxDesc.Using) == "NGRAMBF" {
 				*isStarRocksDialect = true
+			}
+			if gStr, hasG := idxDesc.Properties["gram_size"]; hasG {
+				g64, gErr := strconv.ParseInt(strings.TrimSpace(gStr), 10, 32)
+				if gErr != nil || g64 < 1 || g64 > 255 {
+					return fmt.Errorf("index %q: invalid gram_size %q (must be 1..255)", idxName, gStr)
+				}
+				if g64 != 3 {
+					desc.NgramBfGramSize = int32(g64)
+				}
+			} else if gStr, hasG := idxDesc.Properties["gram_num"]; hasG {
+				g64, gErr := strconv.ParseInt(strings.TrimSpace(gStr), 10, 32)
+				if gErr != nil || g64 < 1 || g64 > 255 {
+					return fmt.Errorf("index %q: invalid gram_num %q (must be 1..255)", idxName, gStr)
+				}
+				if g64 != 3 {
+					desc.NgramBfGramSize = int32(g64)
+				}
+			}
+			if bfStr, hasBF := idxDesc.Properties["bf_size"]; hasBF {
+				bf64, bfErr := strconv.ParseInt(strings.TrimSpace(bfStr), 10, 32)
+				if bfErr != nil || bf64 < 64 || bf64 > 65535 {
+					return fmt.Errorf("index %q: invalid bf_size %q (must be 64..65535)", idxName, bfStr)
+				}
+				if bf64 != 1024 {
+					desc.NgramBfBfSize = int32(bf64)
+				}
 			}
 			desc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))
 		case "ANN", "VECTOR":
