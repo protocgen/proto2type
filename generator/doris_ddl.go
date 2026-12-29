@@ -677,16 +677,6 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 			return false
 		}
 	}
-	for _, rc := range t.RowStoreColumns {
-		if !isValidSQLIdentifier(rc) {
-			return false
-		}
-	}
-	for _, ck := range t.ClusterKey {
-		if !isValidSQLIdentifier(ck) {
-			return false
-		}
-	}
 	if !isValidCompactionPolicy(t.CompactionPolicy) {
 		return false
 	}
@@ -781,6 +771,8 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 		t.BloomFilterColumns,
 		t.DuplicateKeyColumns,
 		t.DistributionColumns,
+		t.RowStoreColumns,
+		t.ClusterKey,
 	} {
 		for _, id := range list {
 			if !isValidSQLIdentifier(id) || !colSet[id] {

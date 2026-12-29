@@ -1165,16 +1165,6 @@ func validateDorisDescriptor(t DorisTableDescriptor) bool {
 	if len(t.RowStoreColumns) > 0 && !t.StoreRowColumn {
 		return false
 	}
-	for _, rc := range t.RowStoreColumns {
-		if !isValidDorisSQLIdentifier(rc) {
-			return false
-		}
-	}
-	for _, ck := range t.ClusterKey {
-		if !isValidDorisSQLIdentifier(ck) {
-			return false
-		}
-	}
 	if len(t.ClusterKey) > 0 && len(t.UniqueKeyColumns) == 0 {
 		hasUK := false
 		for _, c := range t.Columns {
@@ -1273,7 +1263,7 @@ func validateDorisDescriptor(t DorisTableDescriptor) bool {
 			return false
 		}
 	}
-	for _, list := range [][]string{t.UniqueKeyColumns, t.PartitionByColumns, t.InvertedIndexColumns, t.NgramBfColumns, t.BloomFilterColumns, t.DuplicateKeyColumns, t.DistributionColumns} {
+	for _, list := range [][]string{t.UniqueKeyColumns, t.PartitionByColumns, t.InvertedIndexColumns, t.NgramBfColumns, t.BloomFilterColumns, t.DuplicateKeyColumns, t.DistributionColumns, t.RowStoreColumns, t.ClusterKey} {
 		for _, id := range list {
 			if !isValidDorisSQLIdentifier(id) || !colSet[id] {
 				return false
@@ -3619,6 +3609,7 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 	desc := DorisTableDescriptor{TableName: tableName}
 	colOrder := make([]string, 0)
 	colMap := make(map[string]DorisColumnDescriptor)
+	var hasPropertiesBlock, hasGroupCommitProp, isStarRocksDialect bool
 	i := 0
 	for i < len(body) {
 		for i < len(body) && (body[i] == ' ' || body[i] == '\t' || body[i] == '\n' || body[i] == '\r') {
@@ -3691,7 +3682,7 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 		}
 		blockBody := body[openAbs+1 : closeAbs]
 		i = closeAbs + 1
-		if err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap); err != nil {
+		if err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap, &hasPropertiesBlock, &hasGroupCommitProp, &isStarRocksDialect); err != nil {
 			return desc, err
 		}
 	}
@@ -3742,10 +3733,13 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 			desc.SyncTier = "WHOLE_TABLE"
 		}
 	}
+	if hasPropertiesBlock && !hasGroupCommitProp && !isStarRocksDialect && desc.SyncTier != "ICEBERG_ONLY" && (desc.DatabaseScope == "TENANT" || desc.DatabaseScope == "") {
+		desc.DisableGroupCommit = true
+	}
 	return desc, nil
 }
 
-func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody string, colOrder *[]string, colMap map[string]DorisColumnDescriptor) error {
+func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody string, colOrder *[]string, colMap map[string]DorisColumnDescriptor, hasPropertiesBlock, hasGroupCommitProp, isStarRocksDialect *bool) error {
 	header := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(blockHeader), "="))
 	switch {
 	case strings.HasPrefix(header, "column "):
@@ -3806,6 +3800,7 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 		desc.UniqueKeyColumns = uks
 		if header == "primary_key" {
 			desc.EnableMoW = true
+			*isStarRocksDialect = true
 		}
 		if mowStr, hasMoW := kv["merge_on_write"]; hasMoW {
 			mow, bErr := strconv.ParseBool(unquoteHCLString(mowStr))
@@ -3863,6 +3858,7 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 		case "PRIMARY":
 			desc.UniqueKeyColumns = cols
 			desc.EnableMoW = true
+			*isStarRocksDialect = true
 		case "UNIQUE":
 			desc.UniqueKeyColumns = cols
 		case "DUPLICATE", "AGGREGATE":
@@ -4000,11 +3996,21 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 		desc.Indexes = append(desc.Indexes, idxDesc)
 		switch strings.ToUpper(idxDesc.Using) {
 		case "INVERTED", "GIN", "BITMAP":
+			if u := strings.ToUpper(idxDesc.Using); u == "GIN" || u == "BITMAP" {
+				*isStarRocksDialect = true
+			}
 			desc.InvertedIndexColumns = dedupDorisColumnList(append(desc.InvertedIndexColumns, idxDesc.Columns...))
 		case "NGRAM_BF", "NGRAMBF":
+			if strings.ToUpper(idxDesc.Using) == "NGRAMBF" {
+				*isStarRocksDialect = true
+			}
 			desc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))
 		case "ANN", "VECTOR":
-			if dimStr, hasDim := idxDesc.Properties["dim"]; hasDim {
+			if strings.ToUpper(idxDesc.Using) == "VECTOR" {
+				*isStarRocksDialect = true
+			}
+			isGeneratedEmbeddingIdx := idxName == "idx_embedding_hnsw" && len(idxDesc.Columns) == 1 && idxDesc.Columns[0] == "embedding"
+			if dimStr, hasDim := idxDesc.Properties["dim"]; hasDim && isGeneratedEmbeddingIdx {
 				dim64, dErr := strconv.ParseInt(dimStr, 10, 32)
 				if dErr == nil && dim64 > 0 && dim64 <= math.MaxInt32 {
 					desc.EmbeddingDimension = int32(dim64)
@@ -4015,11 +4021,14 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 				if !isValidDorisAnnQuantizer(q) {
 					return fmt.Errorf("index %q: invalid quantizer %q", idxName, qStr)
 				}
-				desc.AnnQuantizer = q
+				if isGeneratedEmbeddingIdx {
+					desc.AnnQuantizer = q
+				}
 			}
 		}
 		return nil
 	case header == "properties":
+		*hasPropertiesBlock = true
 		kv, err := parseHCLKeyValueAssignments(blockBody)
 		if err != nil {
 			return fmt.Errorf("properties: %w", err)
@@ -4030,10 +4039,18 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 			v := unquoteHCLString(rawV)
 			switch k {
 			case "storage_vault_name", "storage_volume":
+				if k == "storage_volume" {
+					*isStarRocksDialect = true
+				}
 				desc.StorageVaultName = v
+			case "datacache.enable":
+				*isStarRocksDialect = true
 			case "colocate_with":
 				desc.ColocateGroup = v
 			case "enable_unique_key_merge_on_write", "enable_persistent_index":
+				if k == "enable_persistent_index" {
+					*isStarRocksDialect = true
+				}
 				if strings.EqualFold(v, "true") {
 					desc.EnableMoW = true
 				}
@@ -4103,6 +4120,7 @@ func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody 
 				}
 				desc.RowStoreColumns = dedupDorisColumnList(rsc)
 			case "group_commit_interval_ms":
+				*hasGroupCommitProp = true
 				ms64, mErr := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
 				if mErr != nil || ms64 <= 0 || ms64 > math.MaxInt32 {
 					return fmt.Errorf("properties: invalid group_commit_interval_ms %q", v)
@@ -4370,6 +4388,24 @@ func lintDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, incl
 					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
 					TableName: tableName,
 					Message:   "light_schema_change cannot be disabled on an existing table",
+				})
+			}
+			beforeCK := dedupDorisColumnList(before.ClusterKey)
+			afterCK := dedupDorisColumnList(after.ClusterKey)
+			if !dorisStringSlicesEqual(beforeCK, afterCK) {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS001_IMMUTABLE_KEY,
+					TableName: tableName,
+					Message:   fmt.Sprintf("cluster_key cannot be mutated on existing table (before=%v, after=%v)", beforeCK, afterCK),
+				})
+			}
+			beforeRS := dedupDorisColumnList(before.RowStoreColumns)
+			afterRS := dedupDorisColumnList(after.RowStoreColumns)
+			if before.StoreRowColumn != after.StoreRowColumn || !dorisStringSlicesEqual(beforeRS, afterRS) {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tableName,
+					Message:   fmt.Sprintf("store_row_column/row_store_columns cannot be mutated on existing table (before=%t/%v, after=%t/%v)", before.StoreRowColumn, beforeRS, after.StoreRowColumn, afterRS),
 				})
 			}
 		}
@@ -4866,6 +4902,12 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
 			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
 		)
+		if after.DynamicPartitionCreateHistoryPartition != nil {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.create_history_partition" = "%t"`, *after.DynamicPartitionCreateHistoryPartition))
+		}
+		if after.DynamicPartitionHistoryPartitionNum > 0 {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.history_partition_num" = "%d"`, after.DynamicPartitionHistoryPartitionNum))
+		}
 	} else if beforeUnit != "" && afterUnit == "" {
 		if !before.DynamicPartitionDisabled {
 			props = append(props, `"dynamic_partition.enable" = "false"`)
@@ -4889,6 +4931,18 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		afterPrefix := effectiveDorisDynamicPartitionPrefix(after)
 		if beforePrefix != afterPrefix {
 			props = append(props, fmt.Sprintf(`"dynamic_partition.prefix" = %q`, afterPrefix))
+		}
+		beforeCHP := before.DynamicPartitionCreateHistoryPartition != nil && *before.DynamicPartitionCreateHistoryPartition
+		afterCHP := after.DynamicPartitionCreateHistoryPartition != nil && *after.DynamicPartitionCreateHistoryPartition
+		if beforeCHP != afterCHP {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.create_history_partition" = "%t"`, afterCHP))
+		}
+		if before.DynamicPartitionHistoryPartitionNum != after.DynamicPartitionHistoryPartitionNum {
+			if after.DynamicPartitionHistoryPartitionNum > 0 {
+				props = append(props, fmt.Sprintf(`"dynamic_partition.history_partition_num" = "%d"`, after.DynamicPartitionHistoryPartitionNum))
+			} else if afterCHP {
+				props = append(props, `"dynamic_partition.history_partition_num" = "-1"`)
+			}
 		}
 	}
 	if len(props) == 0 {
