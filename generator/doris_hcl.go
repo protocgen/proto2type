@@ -1282,6 +1282,7 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 
 	colOrder := make([]string, 0)
 	colMap := make(map[string]DorisColumnDescriptor)
+	var hasPropertiesBlock, hasGroupCommitProp, isStarRocksDialect bool
 
 	i := 0
 	for i < len(body) {
@@ -1361,7 +1362,7 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 		blockBody := body[openAbs+1 : closeAbs]
 		i = closeAbs + 1
 
-		if err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap); err != nil {
+		if err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap, &hasPropertiesBlock, &hasGroupCommitProp, &isStarRocksDialect); err != nil {
 			return desc, err
 		}
 	}
@@ -1415,6 +1416,11 @@ func parseDorisAtlasTableBlock(tableName, body string) (DorisTableDescriptor, er
 			desc.SyncTier = "WHOLE_TABLE"
 		}
 	}
+	if hasPropertiesBlock && !hasGroupCommitProp && !isStarRocksDialect &&
+		desc.SyncTier != "ICEBERG_ONLY" &&
+		(desc.DatabaseScope == "TENANT" || desc.DatabaseScope == "") {
+		desc.DisableGroupCommit = true
+	}
 
 	return desc, nil
 }
@@ -1427,6 +1433,9 @@ func applyDorisAtlasSubBlock(
 	blockBody string,
 	colOrder *[]string,
 	colMap map[string]DorisColumnDescriptor,
+	hasPropertiesBlock *bool,
+	hasGroupCommitProp *bool,
+	isStarRocksDialect *bool,
 ) error {
 	header := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(blockHeader), "="))
 	switch {
@@ -1496,6 +1505,7 @@ func applyDorisAtlasSubBlock(
 		desc.UniqueKeyColumns = uks
 		if header == "primary_key" {
 			desc.EnableMoW = true
+			*isStarRocksDialect = true
 		}
 		if mowStr, hasMoW := kv["merge_on_write"]; hasMoW {
 			mow, bErr := strconv.ParseBool(unquoteHCLString(mowStr))
@@ -1555,6 +1565,7 @@ func applyDorisAtlasSubBlock(
 		case "PRIMARY":
 			desc.UniqueKeyColumns = cols
 			desc.EnableMoW = true
+			*isStarRocksDialect = true
 		case "UNIQUE":
 			desc.UniqueKeyColumns = cols
 		case "DUPLICATE", "AGGREGATE":
@@ -1695,11 +1706,21 @@ func applyDorisAtlasSubBlock(
 		desc.Indexes = append(desc.Indexes, idxDesc)
 		switch strings.ToUpper(idxDesc.Using) {
 		case "INVERTED", "GIN", "BITMAP":
+			if u := strings.ToUpper(idxDesc.Using); u == "GIN" || u == "BITMAP" {
+				*isStarRocksDialect = true
+			}
 			desc.InvertedIndexColumns = dedupDorisColumnList(append(desc.InvertedIndexColumns, idxDesc.Columns...))
 		case "NGRAM_BF", "NGRAMBF":
+			if strings.ToUpper(idxDesc.Using) == "NGRAMBF" {
+				*isStarRocksDialect = true
+			}
 			desc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))
 		case "ANN", "VECTOR":
-			if dimStr, hasDim := idxDesc.Properties["dim"]; hasDim {
+			if strings.ToUpper(idxDesc.Using) == "VECTOR" {
+				*isStarRocksDialect = true
+			}
+			isGeneratedEmbeddingIdx := idxName == "idx_embedding_hnsw" && len(idxDesc.Columns) == 1 && idxDesc.Columns[0] == "embedding"
+			if dimStr, hasDim := idxDesc.Properties["dim"]; hasDim && isGeneratedEmbeddingIdx {
 				dim64, dErr := strconv.ParseInt(dimStr, 10, 32)
 				if dErr == nil && dim64 > 0 && dim64 <= math.MaxInt32 {
 					desc.EmbeddingDimension = int32(dim64)
@@ -1710,12 +1731,15 @@ func applyDorisAtlasSubBlock(
 				if !isValidAnnQuantizer(q) {
 					return fmt.Errorf("index %q: invalid quantizer %q", idxName, qStr)
 				}
-				desc.AnnQuantizer = q
+				if isGeneratedEmbeddingIdx {
+					desc.AnnQuantizer = q
+				}
 			}
 		}
 		return nil
 
 	case header == "properties":
+		*hasPropertiesBlock = true
 		kv, err := parseHCLKeyValueAssignments(blockBody)
 		if err != nil {
 			return fmt.Errorf("properties: %w", err)
@@ -1726,10 +1750,18 @@ func applyDorisAtlasSubBlock(
 			v := unquoteHCLString(rawV)
 			switch k {
 			case "storage_vault_name", "storage_volume":
+				if k == "storage_volume" {
+					*isStarRocksDialect = true
+				}
 				desc.StorageVaultName = v
+			case "datacache.enable":
+				*isStarRocksDialect = true
 			case "colocate_with":
 				desc.ColocateGroup = v
 			case "enable_unique_key_merge_on_write", "enable_persistent_index":
+				if k == "enable_persistent_index" {
+					*isStarRocksDialect = true
+				}
 				if strings.EqualFold(v, "true") {
 					desc.EnableMoW = true
 				}
@@ -1794,6 +1826,7 @@ func applyDorisAtlasSubBlock(
 				}
 				desc.RowStoreColumns = dedupDorisColumnList(rsc)
 			case "group_commit_interval_ms":
+				*hasGroupCommitProp = true
 				ms64, mErr := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
 				if mErr != nil || ms64 <= 0 || ms64 > math.MaxInt32 {
 					return fmt.Errorf("properties: invalid group_commit_interval_ms %q", v)
@@ -3279,6 +3312,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\tdesc := DorisTableDescriptor{TableName: tableName}")
 	g.P("\tcolOrder := make([]string, 0)")
 	g.P("\tcolMap := make(map[string]DorisColumnDescriptor)")
+	g.P("\tvar hasPropertiesBlock, hasGroupCommitProp, isStarRocksDialect bool")
 	g.P("\ti := 0")
 	g.P("\tfor i < len(body) {")
 	g.P("\t\tfor i < len(body) && (body[i] == ' ' || body[i] == '\\t' || body[i] == '\\n' || body[i] == '\\r') {")
@@ -3351,7 +3385,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t}")
 	g.P("\t\tblockBody := body[openAbs+1 : closeAbs]")
 	g.P("\t\ti = closeAbs + 1")
-	g.P("\t\tif err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap); err != nil {")
+	g.P("\t\tif err := applyDorisAtlasSubBlock(&desc, blockHeader, blockBody, &colOrder, colMap, &hasPropertiesBlock, &hasGroupCommitProp, &isStarRocksDialect); err != nil {")
 	g.P("\t\t\treturn desc, err")
 	g.P("\t\t}")
 	g.P("\t}")
@@ -3402,11 +3436,14 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\tdesc.SyncTier = \"WHOLE_TABLE\"")
 	g.P("\t\t}")
 	g.P("\t}")
+	g.P("\tif hasPropertiesBlock && !hasGroupCommitProp && !isStarRocksDialect && desc.SyncTier != \"ICEBERG_ONLY\" && (desc.DatabaseScope == \"TENANT\" || desc.DatabaseScope == \"\") {")
+	g.P("\t\tdesc.DisableGroupCommit = true")
+	g.P("\t}")
 	g.P("\treturn desc, nil")
 	g.P("}")
 	g.P()
 
-	g.P("func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody string, colOrder *[]string, colMap map[string]DorisColumnDescriptor) error {")
+	g.P("func applyDorisAtlasSubBlock(desc *DorisTableDescriptor, blockHeader, blockBody string, colOrder *[]string, colMap map[string]DorisColumnDescriptor, hasPropertiesBlock, hasGroupCommitProp, isStarRocksDialect *bool) error {")
 	g.P("\theader := ", stringsTrimSpace, "(", stringsTrimSuffix, "(", stringsTrimSpace, "(blockHeader), \"=\"))")
 	g.P("\tswitch {")
 	g.P("\tcase ", stringsHasPrefix, "(header, \"column \"):")
@@ -3467,6 +3504,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tdesc.UniqueKeyColumns = uks")
 	g.P("\t\tif header == \"primary_key\" {")
 	g.P("\t\t\tdesc.EnableMoW = true")
+	g.P("\t\t\t*isStarRocksDialect = true")
 	g.P("\t\t}")
 	g.P("\t\tif mowStr, hasMoW := kv[\"merge_on_write\"]; hasMoW {")
 	g.P("\t\t\tmow, bErr := ", strconvParseBool, "(unquoteHCLString(mowStr))")
@@ -3524,6 +3562,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tcase \"PRIMARY\":")
 	g.P("\t\t\tdesc.UniqueKeyColumns = cols")
 	g.P("\t\t\tdesc.EnableMoW = true")
+	g.P("\t\t\t*isStarRocksDialect = true")
 	g.P("\t\tcase \"UNIQUE\":")
 	g.P("\t\t\tdesc.UniqueKeyColumns = cols")
 	g.P("\t\tcase \"DUPLICATE\", \"AGGREGATE\":")
@@ -3661,11 +3700,21 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tdesc.Indexes = append(desc.Indexes, idxDesc)")
 	g.P("\t\tswitch ", stringsToUpper, "(idxDesc.Using) {")
 	g.P("\t\tcase \"INVERTED\", \"GIN\", \"BITMAP\":")
+	g.P("\t\t\tif u := ", stringsToUpper, "(idxDesc.Using); u == \"GIN\" || u == \"BITMAP\" {")
+	g.P("\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t}")
 	g.P("\t\t\tdesc.InvertedIndexColumns = dedupDorisColumnList(append(desc.InvertedIndexColumns, idxDesc.Columns...))")
 	g.P("\t\tcase \"NGRAM_BF\", \"NGRAMBF\":")
+	g.P("\t\t\tif ", stringsToUpper, "(idxDesc.Using) == \"NGRAMBF\" {")
+	g.P("\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t}")
 	g.P("\t\t\tdesc.NgramBfColumns = dedupDorisColumnList(append(desc.NgramBfColumns, idxDesc.Columns...))")
 	g.P("\t\tcase \"ANN\", \"VECTOR\":")
-	g.P("\t\t\tif dimStr, hasDim := idxDesc.Properties[\"dim\"]; hasDim {")
+	g.P("\t\t\tif ", stringsToUpper, "(idxDesc.Using) == \"VECTOR\" {")
+	g.P("\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t}")
+	g.P("\t\t\tisGeneratedEmbeddingIdx := idxName == \"idx_embedding_hnsw\" && len(idxDesc.Columns) == 1 && idxDesc.Columns[0] == \"embedding\"")
+	g.P("\t\t\tif dimStr, hasDim := idxDesc.Properties[\"dim\"]; hasDim && isGeneratedEmbeddingIdx {")
 	g.P("\t\t\t\tdim64, dErr := ", strconvParseInt, "(dimStr, 10, 32)")
 	g.P("\t\t\t\tif dErr == nil && dim64 > 0 && dim64 <= ", mathMaxInt32, " {")
 	g.P("\t\t\t\t\tdesc.EmbeddingDimension = int32(dim64)")
@@ -3676,11 +3725,14 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\tif !isValidDorisAnnQuantizer(q) {")
 	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"index %q: invalid quantizer %q\", idxName, qStr)")
 	g.P("\t\t\t\t}")
-	g.P("\t\t\t\tdesc.AnnQuantizer = q")
+	g.P("\t\t\t\tif isGeneratedEmbeddingIdx {")
+	g.P("\t\t\t\t\tdesc.AnnQuantizer = q")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\treturn nil")
 	g.P("\tcase header == \"properties\":")
+	g.P("\t\t*hasPropertiesBlock = true")
 	g.P("\t\tkv, err := parseHCLKeyValueAssignments(blockBody)")
 	g.P("\t\tif err != nil {")
 	g.P("\t\t\treturn ", fmtErrorf, "(\"properties: %w\", err)")
@@ -3691,10 +3743,18 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\tv := unquoteHCLString(rawV)")
 	g.P("\t\t\tswitch k {")
 	g.P("\t\t\tcase \"storage_vault_name\", \"storage_volume\":")
+	g.P("\t\t\t\tif k == \"storage_volume\" {")
+	g.P("\t\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t\tdesc.StorageVaultName = v")
+	g.P("\t\t\tcase \"datacache.enable\":")
+	g.P("\t\t\t\t*isStarRocksDialect = true")
 	g.P("\t\t\tcase \"colocate_with\":")
 	g.P("\t\t\t\tdesc.ColocateGroup = v")
 	g.P("\t\t\tcase \"enable_unique_key_merge_on_write\", \"enable_persistent_index\":")
+	g.P("\t\t\t\tif k == \"enable_persistent_index\" {")
+	g.P("\t\t\t\t\t*isStarRocksDialect = true")
+	g.P("\t\t\t\t}")
 	g.P("\t\t\t\tif ", stringsEqualFold, "(v, \"true\") {")
 	g.P("\t\t\t\t\tdesc.EnableMoW = true")
 	g.P("\t\t\t\t}")
@@ -3764,6 +3824,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t}")
 	g.P("\t\t\t\tdesc.RowStoreColumns = dedupDorisColumnList(rsc)")
 	g.P("\t\t\tcase \"group_commit_interval_ms\":")
+	g.P("\t\t\t\t*hasGroupCommitProp = true")
 	g.P("\t\t\t\tms64, mErr := ", strconvParseInt, "(", stringsTrimSpace, "(v), 10, 32)")
 	g.P("\t\t\t\tif mErr != nil || ms64 <= 0 || ms64 > ", mathMaxInt32, " {")
 	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"properties: invalid group_commit_interval_ms %q\", v)")

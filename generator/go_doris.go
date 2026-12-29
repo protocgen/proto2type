@@ -542,18 +542,6 @@ func validateDorisTableMeta(msg *protogen.Message, meta *DorisTableMetaIR) error
 			return fmt.Errorf("message %s: invalid SQL identifier in row_store_columns %q", fullName, rc)
 		}
 	}
-	if len(meta.ClusterKey) > 0 && len(meta.UniqueKeyColumns) == 0 {
-		hasUK := false
-		for _, f := range msg.Fields {
-			if cm := extractDorisColumnMeta(f); cm != nil && cm.IsUniqueKey {
-				hasUK = true
-				break
-			}
-		}
-		if !hasUK {
-			return fmt.Errorf("message %s: cluster_key requires a UNIQUE KEY table", fullName)
-		}
-	}
 	for _, ck := range meta.ClusterKey {
 		if !isValidSQLIdentifier(ck) {
 			return fmt.Errorf("message %s: invalid SQL identifier in cluster_key %q", fullName, ck)
@@ -913,6 +901,12 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 	if err := checkColsExist("bloom_filter_columns", bloomCols); err != nil {
 		return nil, err
 	}
+	if err := checkColsExist("row_store_columns", dedupDorisColumnList(meta.RowStoreColumns)); err != nil {
+		return nil, err
+	}
+	if err := checkColsExist("cluster_key", dedupDorisColumnList(meta.ClusterKey)); err != nil {
+		return nil, err
+	}
 	if err := checkColExists("distributed_by_column", meta.DistributedByColumn); err != nil {
 		return nil, err
 	}
@@ -927,6 +921,9 @@ func buildDorisTableIR(msg *protogen.Message, meta *DorisTableMetaIR, opts *Opti
 		return nil, err
 	}
 
+	if len(meta.ClusterKey) > 0 && len(uks) == 0 {
+		return nil, fmt.Errorf("message %s: cluster_key requires a UNIQUE KEY table", msg.Desc.FullName())
+	}
 	compactionPolicy := strings.ToLower(strings.TrimSpace(meta.CompactionPolicy))
 	if compactionPolicy == "time_series" && len(uks) > 0 {
 		return nil, fmt.Errorf("message %s: compaction_policy \"time_series\" requires a DUPLICATE KEY table and cannot be combined with UNIQUE KEY columns", msg.Desc.FullName())
@@ -2978,16 +2975,6 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\tif len(t.RowStoreColumns) > 0 && !t.StoreRowColumn {")
 	g.P("\t\treturn false")
 	g.P("\t}")
-	g.P("\tfor _, rc := range t.RowStoreColumns {")
-	g.P("\t\tif !isValidDorisSQLIdentifier(rc) {")
-	g.P("\t\t\treturn false")
-	g.P("\t\t}")
-	g.P("\t}")
-	g.P("\tfor _, ck := range t.ClusterKey {")
-	g.P("\t\tif !isValidDorisSQLIdentifier(ck) {")
-	g.P("\t\t\treturn false")
-	g.P("\t\t}")
-	g.P("\t}")
 	g.P("\tif len(t.ClusterKey) > 0 && len(t.UniqueKeyColumns) == 0 {")
 	g.P("\t\thasUK := false")
 	g.P("\t\tfor _, c := range t.Columns {")
@@ -3086,7 +3073,7 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\treturn false")
 	g.P("\t\t}")
 	g.P("\t}")
-	g.P("\tfor _, list := range [][]string{t.UniqueKeyColumns, t.PartitionByColumns, t.InvertedIndexColumns, t.NgramBfColumns, t.BloomFilterColumns, t.DuplicateKeyColumns, t.DistributionColumns} {")
+	g.P("\tfor _, list := range [][]string{t.UniqueKeyColumns, t.PartitionByColumns, t.InvertedIndexColumns, t.NgramBfColumns, t.BloomFilterColumns, t.DuplicateKeyColumns, t.DistributionColumns, t.RowStoreColumns, t.ClusterKey} {")
 	g.P("\t\tfor _, id := range list {")
 	g.P("\t\t\tif !isValidDorisSQLIdentifier(id) || !colSet[id] {")
 	g.P("\t\t\t\treturn false")
@@ -4433,6 +4420,24 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t\tMessage:   \"light_schema_change cannot be disabled on an existing table\",")
 	g.P("\t\t\t\t})")
 	g.P("\t\t\t}")
+	g.P("\t\t\tbeforeCK := dedupDorisColumnList(before.ClusterKey)")
+	g.P("\t\t\tafterCK := dedupDorisColumnList(after.ClusterKey)")
+	g.P("\t\t\tif !dorisStringSlicesEqual(beforeCK, afterCK) {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS001_IMMUTABLE_KEY,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   ", fmtSprintf, "(\"cluster_key cannot be mutated on existing table (before=%v, after=%v)\", beforeCK, afterCK),")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
+	g.P("\t\t\tbeforeRS := dedupDorisColumnList(before.RowStoreColumns)")
+	g.P("\t\t\tafterRS := dedupDorisColumnList(after.RowStoreColumns)")
+	g.P("\t\t\tif before.StoreRowColumn != after.StoreRowColumn || !dorisStringSlicesEqual(beforeRS, afterRS) {")
+	g.P("\t\t\t\tviolations = append(violations, DorisEvolutionViolation{")
+	g.P("\t\t\t\t\tRule:      DORIS003_IMMUTABLE_DISTRIBUTION,")
+	g.P("\t\t\t\t\tTableName: tableName,")
+	g.P("\t\t\t\t\tMessage:   ", fmtSprintf, "(\"store_row_column/row_store_columns cannot be mutated on existing table (before=%t/%v, after=%t/%v)\", before.StoreRowColumn, beforeRS, after.StoreRowColumn, afterRS),")
+	g.P("\t\t\t\t})")
+	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tbeforeColByName := make(map[string]DorisColumnDescriptor, len(before.Columns))")
@@ -4929,6 +4934,12 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.end\" = \"%d\"`, after.DynamicPartitionEnd),")
 	g.P("\t\t\t", fmtSprintf, "(`\"dynamic_partition.prefix\" = %q`, effectiveDorisDynamicPartitionPrefix(after)),")
 	g.P("\t\t)")
+	g.P("\t\tif after.DynamicPartitionCreateHistoryPartition != nil {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.create_history_partition\" = \"%t\"`, *after.DynamicPartitionCreateHistoryPartition))")
+	g.P("\t\t}")
+	g.P("\t\tif after.DynamicPartitionHistoryPartitionNum > 0 {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.history_partition_num\" = \"%d\"`, after.DynamicPartitionHistoryPartitionNum))")
+	g.P("\t\t}")
 	g.P("\t} else if beforeUnit != \"\" && afterUnit == \"\" {")
 	g.P("\t\tif !before.DynamicPartitionDisabled {")
 	g.P("\t\t\tprops = append(props, `\"dynamic_partition.enable\" = \"false\"`)")
@@ -4952,6 +4963,18 @@ func emitDorisSharedRuntimeTypes(g *protogen.GeneratedFile) {
 	g.P("\t\tafterPrefix := effectiveDorisDynamicPartitionPrefix(after)")
 	g.P("\t\tif beforePrefix != afterPrefix {")
 	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.prefix\" = %q`, afterPrefix))")
+	g.P("\t\t}")
+	g.P("\t\tbeforeCHP := before.DynamicPartitionCreateHistoryPartition != nil && *before.DynamicPartitionCreateHistoryPartition")
+	g.P("\t\tafterCHP := after.DynamicPartitionCreateHistoryPartition != nil && *after.DynamicPartitionCreateHistoryPartition")
+	g.P("\t\tif beforeCHP != afterCHP {")
+	g.P("\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.create_history_partition\" = \"%t\"`, afterCHP))")
+	g.P("\t\t}")
+	g.P("\t\tif before.DynamicPartitionHistoryPartitionNum != after.DynamicPartitionHistoryPartitionNum {")
+	g.P("\t\t\tif after.DynamicPartitionHistoryPartitionNum > 0 {")
+	g.P("\t\t\t\tprops = append(props, ", fmtSprintf, "(`\"dynamic_partition.history_partition_num\" = \"%d\"`, after.DynamicPartitionHistoryPartitionNum))")
+	g.P("\t\t\t} else if afterCHP {")
+	g.P("\t\t\t\tprops = append(props, `\"dynamic_partition.history_partition_num\" = \"-1\"`)")
+	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif len(props) == 0 {")

@@ -179,6 +179,24 @@ func lintDorisTableEvolutionWithOptions(before, after DorisTableDescriptor, incl
 					Message:   "light_schema_change cannot be disabled on an existing table",
 				})
 			}
+			beforeCK := dedupDorisColumnList(before.ClusterKey)
+			afterCK := dedupDorisColumnList(after.ClusterKey)
+			if !dorisStringSlicesEqual(beforeCK, afterCK) {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS001_IMMUTABLE_KEY,
+					TableName: tableName,
+					Message:   fmt.Sprintf("cluster_key cannot be mutated on existing table (before=%v, after=%v)", beforeCK, afterCK),
+				})
+			}
+			beforeRS := dedupDorisColumnList(before.RowStoreColumns)
+			afterRS := dedupDorisColumnList(after.RowStoreColumns)
+			if before.StoreRowColumn != after.StoreRowColumn || !dorisStringSlicesEqual(beforeRS, afterRS) {
+				violations = append(violations, DorisEvolutionViolation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tableName,
+					Message:   fmt.Sprintf("store_row_column/row_store_columns cannot be mutated on existing table (before=%t/%v, after=%t/%v)", before.StoreRowColumn, beforeRS, after.StoreRowColumn, afterRS),
+				})
+			}
 		}
 	}
 
@@ -1190,6 +1208,12 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 			fmt.Sprintf(`"dynamic_partition.end" = "%d"`, after.DynamicPartitionEnd),
 			fmt.Sprintf(`"dynamic_partition.prefix" = %q`, effectiveDorisDynamicPartitionPrefix(after)),
 		)
+		if after.DynamicPartitionCreateHistoryPartition != nil {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.create_history_partition" = "%t"`, *after.DynamicPartitionCreateHistoryPartition))
+		}
+		if after.DynamicPartitionHistoryPartitionNum > 0 {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.history_partition_num" = "%d"`, after.DynamicPartitionHistoryPartitionNum))
+		}
 	} else if beforeUnit != "" && afterUnit == "" {
 		if !before.DynamicPartitionDisabled {
 			props = append(props, `"dynamic_partition.enable" = "false"`)
@@ -1213,6 +1237,18 @@ func buildDorisDynamicPartitionAlterSQL(before, after DorisTableDescriptor, full
 		afterPrefix := effectiveDorisDynamicPartitionPrefix(after)
 		if beforePrefix != afterPrefix {
 			props = append(props, fmt.Sprintf(`"dynamic_partition.prefix" = %q`, afterPrefix))
+		}
+		beforeCHP := before.DynamicPartitionCreateHistoryPartition != nil && *before.DynamicPartitionCreateHistoryPartition
+		afterCHP := after.DynamicPartitionCreateHistoryPartition != nil && *after.DynamicPartitionCreateHistoryPartition
+		if beforeCHP != afterCHP {
+			props = append(props, fmt.Sprintf(`"dynamic_partition.create_history_partition" = "%t"`, afterCHP))
+		}
+		if before.DynamicPartitionHistoryPartitionNum != after.DynamicPartitionHistoryPartitionNum {
+			if after.DynamicPartitionHistoryPartitionNum > 0 {
+				props = append(props, fmt.Sprintf(`"dynamic_partition.history_partition_num" = "%d"`, after.DynamicPartitionHistoryPartitionNum))
+			} else if afterCHP {
+				props = append(props, `"dynamic_partition.history_partition_num" = "-1"`)
+			}
 		}
 	}
 	if len(props) == 0 {
