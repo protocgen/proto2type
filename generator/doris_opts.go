@@ -80,46 +80,54 @@ type ForeignKeyIR struct {
 // metadata extracted from either (proto2type.message).table (extension 1307)
 // or legacy table_meta (extension 50201).
 type DorisTableMetaIR struct {
-	TableName                string
-	DatabaseScope            string
-	SyncTier                 string
-	UniqueKeyColumns         []string
-	PartitionByColumns       []string
-	ColocateGroup            string
-	SequenceCol              string
-	InvertedIndexColumns     []string
-	NgramBfColumns           []string
-	BloomFilterColumns       []string
-	DistributedByColumn      string
-	DistributedByColumns     []string
-	DuplicateKeyColumns      []string
-	FileCacheTTLSeconds      int32
-	StorageVaultName         string
-	IcebergCatalog           string
-	EmbeddingDimension       int32
-	WriterService            string
-	ReaderServices           []string
-	PrimaryKeyFields         []string
-	Indexes                  []IndexDefIR
-	Checks                   []CheckDefIR
-	IsSingleton              bool
-	ForeignKeys              []ForeignKeyDefIR
-	SingletonCheckName       string
-	SingletonCheckExpr       string
-	DatabaseName             string
-	Buckets                  int32
-	DynamicPartitionTimeUnit string
-	DynamicPartitionStart    int32
-	DynamicPartitionEnd      int32
-	DynamicPartitionPrefix   string
-	AutoPartitionTimeUnit    string
-	GroupCommitIntervalMs    int32
-	CompactionPolicy         string
-	LightSchemaChange        *bool
-	Domain                   string
-	Tags                     []string
-	SemanticRelations        []string
-	FromLegacyDorisExt       bool
+	TableName                              string
+	DatabaseScope                          string
+	SyncTier                               string
+	UniqueKeyColumns                       []string
+	PartitionByColumns                     []string
+	ColocateGroup                          string
+	SequenceCol                            string
+	InvertedIndexColumns                   []string
+	NgramBfColumns                         []string
+	BloomFilterColumns                     []string
+	DistributedByColumn                    string
+	DistributedByColumns                   []string
+	DuplicateKeyColumns                    []string
+	FileCacheTTLSeconds                    int32
+	StorageVaultName                       string
+	IcebergCatalog                         string
+	EmbeddingDimension                     int32
+	WriterService                          string
+	ReaderServices                         []string
+	PrimaryKeyFields                       []string
+	Indexes                                []IndexDefIR
+	Checks                                 []CheckDefIR
+	IsSingleton                            bool
+	ForeignKeys                            []ForeignKeyDefIR
+	SingletonCheckName                     string
+	SingletonCheckExpr                     string
+	DatabaseName                           string
+	Buckets                                int32
+	DynamicPartitionTimeUnit               string
+	DynamicPartitionStart                  int32
+	DynamicPartitionEnd                    int32
+	DynamicPartitionPrefix                 string
+	AutoPartitionTimeUnit                  string
+	GroupCommitIntervalMs                  int32
+	CompactionPolicy                       string
+	LightSchemaChange                      *bool
+	StoreRowColumn                         bool
+	RowStoreColumns                        []string
+	ClusterKey                             []string
+	BucketTier                             string
+	DynamicPartitionCreateHistoryPartition *bool
+	DynamicPartitionHistoryPartitionNum    int32
+	DisableGroupCommit                     bool
+	AnnQuantizer                           string
+	Domain                                 string
+	Tags                                   []string
+	SemanticRelations                      []string
+	FromLegacyDorisExt                     bool
 }
 
 // isEmpty reports whether m is nil or has all zero-valued fields.
@@ -163,6 +171,14 @@ func (m *DorisTableMetaIR) isEmpty() bool {
 		m.GroupCommitIntervalMs == 0 &&
 		m.CompactionPolicy == "" &&
 		m.LightSchemaChange == nil &&
+		!m.StoreRowColumn &&
+		len(m.RowStoreColumns) == 0 &&
+		len(m.ClusterKey) == 0 &&
+		m.BucketTier == "" &&
+		m.DynamicPartitionCreateHistoryPartition == nil &&
+		m.DynamicPartitionHistoryPartitionNum == 0 &&
+		!m.DisableGroupCommit &&
+		m.AnnQuantizer == "" &&
 		m.Domain == "" &&
 		len(m.Tags) == 0 &&
 		len(m.SemanticRelations) == 0
@@ -200,7 +216,15 @@ func (m *DorisTableMetaIR) hasDorisSpecificFields() bool {
 		m.AutoPartitionTimeUnit != "" ||
 		m.GroupCommitIntervalMs != 0 ||
 		m.CompactionPolicy != "" ||
-		m.LightSchemaChange != nil
+		m.LightSchemaChange != nil ||
+		m.StoreRowColumn ||
+		len(m.RowStoreColumns) > 0 ||
+		len(m.ClusterKey) > 0 ||
+		m.BucketTier != "" ||
+		m.DynamicPartitionCreateHistoryPartition != nil ||
+		m.DynamicPartitionHistoryPartitionNum != 0 ||
+		m.DisableGroupCommit ||
+		m.AnnQuantizer != ""
 }
 
 // DorisColumnMetaIR holds Apache Doris 4.x, Apache Iceberg, and PostgreSQL column-level
@@ -400,6 +424,24 @@ func isValidAutoPartitionTimeUnit(u string) bool {
 func isValidCompactionPolicy(p string) bool {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "", "time_series", "size_based":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidBucketTier(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "", "TENANT_BUCKETS", "TENANT_SMALL_BUCKETS", "TENANT_CONFIG_BUCKETS":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidAnnQuantizer(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "flat", "sq8", "sq4", "pq":
 		return true
 	default:
 		return false
@@ -916,6 +958,26 @@ func mergeTableMeta(dst, src *DorisTableMetaIR) {
 	if dst.LightSchemaChange == nil && src.LightSchemaChange != nil {
 		dst.LightSchemaChange = cloneBoolPtr(src.LightSchemaChange)
 	}
+	if !dst.StoreRowColumn && src.StoreRowColumn {
+		dst.StoreRowColumn = true
+	}
+	dst.RowStoreColumns = mergeUniqueStrings(dst.RowStoreColumns, src.RowStoreColumns)
+	dst.ClusterKey = mergeUniqueStrings(dst.ClusterKey, src.ClusterKey)
+	if dst.BucketTier == "" && src.BucketTier != "" {
+		dst.BucketTier = src.BucketTier
+	}
+	if dst.DynamicPartitionCreateHistoryPartition == nil && src.DynamicPartitionCreateHistoryPartition != nil {
+		dst.DynamicPartitionCreateHistoryPartition = cloneBoolPtr(src.DynamicPartitionCreateHistoryPartition)
+	}
+	if dst.DynamicPartitionHistoryPartitionNum == 0 && src.DynamicPartitionHistoryPartitionNum != 0 {
+		dst.DynamicPartitionHistoryPartitionNum = src.DynamicPartitionHistoryPartitionNum
+	}
+	if !dst.DisableGroupCommit && src.DisableGroupCommit {
+		dst.DisableGroupCommit = true
+	}
+	if dst.AnnQuantizer == "" && src.AnnQuantizer != "" {
+		dst.AnnQuantizer = src.AnnQuantizer
+	}
 	if dst.Domain == "" && src.Domain != "" {
 		dst.Domain = src.Domain
 	}
@@ -1038,45 +1100,53 @@ func extractDorisTableMeta(msg *protogen.Message) *DorisTableMetaIR {
 			}
 		}
 		out := &DorisTableMetaIR{
-			TableName:                t.GetTableName(),
-			DatabaseScope:            normalizeDatabaseScope(t.GetDatabaseScope()),
-			SyncTier:                 normalizeSyncTier(t.GetSyncTier()),
-			UniqueKeyColumns:         mergeUniqueStrings(nil, t.GetUniqueKeyColumns()),
-			PartitionByColumns:       mergeUniqueStrings(nil, t.GetPartitionByColumns()),
-			ColocateGroup:            t.GetColocateGroup(),
-			SequenceCol:              t.GetSequenceCol(),
-			InvertedIndexColumns:     mergeUniqueStrings(nil, t.GetInvertedIndexColumns()),
-			NgramBfColumns:           mergeUniqueStrings(nil, t.GetNgramBfColumns()),
-			BloomFilterColumns:       mergeUniqueStrings(nil, t.GetBloomFilterColumns()),
-			DistributedByColumn:      t.GetDistributedByColumn(),
-			DistributedByColumns:     mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetDistributedByColumns())),
-			DuplicateKeyColumns:      mergeUniqueStrings(nil, t.GetDuplicateKeyColumns()),
-			FileCacheTTLSeconds:      t.GetFileCacheTtlSeconds(),
-			StorageVaultName:         t.GetStorageVaultName(),
-			IcebergCatalog:           t.GetIcebergCatalog(),
-			EmbeddingDimension:       t.GetEmbeddingDimension(),
-			WriterService:            strings.TrimSpace(t.GetWriterService()),
-			ReaderServices:           mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetReaderServices())),
-			PrimaryKeyFields:         mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetPrimaryKeyFields())),
-			Indexes:                  indexes,
-			Checks:                   checks,
-			IsSingleton:              t.GetIsSingleton(),
-			ForeignKeys:              fks,
-			SingletonCheckName:       strings.TrimSpace(t.GetSingletonCheckName()),
-			SingletonCheckExpr:       strings.TrimSpace(t.GetSingletonCheckExpr()),
-			DatabaseName:             strings.TrimSpace(t.GetDatabaseName()),
-			Buckets:                  t.GetBuckets(),
-			DynamicPartitionTimeUnit: strings.TrimSpace(t.GetDynamicPartitionTimeUnit()),
-			DynamicPartitionStart:    t.GetDynamicPartitionStart(),
-			DynamicPartitionEnd:      t.GetDynamicPartitionEnd(),
-			DynamicPartitionPrefix:   strings.TrimSpace(t.GetDynamicPartitionPrefix()),
-			AutoPartitionTimeUnit:    strings.TrimSpace(t.GetAutoPartitionTimeUnit()),
-			GroupCommitIntervalMs:    t.GetGroupCommitIntervalMs(),
-			CompactionPolicy:         strings.TrimSpace(t.GetCompactionPolicy()),
-			LightSchemaChange:        cloneBoolPtr(t.LightSchemaChange),
-			Domain:                   strings.TrimSpace(t.GetDomain()),
-			Tags:                     mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetTags())),
-			SemanticRelations:        mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetSemanticRelations())),
+			TableName:                              t.GetTableName(),
+			DatabaseScope:                          normalizeDatabaseScope(t.GetDatabaseScope()),
+			SyncTier:                               normalizeSyncTier(t.GetSyncTier()),
+			UniqueKeyColumns:                       mergeUniqueStrings(nil, t.GetUniqueKeyColumns()),
+			PartitionByColumns:                     mergeUniqueStrings(nil, t.GetPartitionByColumns()),
+			ColocateGroup:                          t.GetColocateGroup(),
+			SequenceCol:                            t.GetSequenceCol(),
+			InvertedIndexColumns:                   mergeUniqueStrings(nil, t.GetInvertedIndexColumns()),
+			NgramBfColumns:                         mergeUniqueStrings(nil, t.GetNgramBfColumns()),
+			BloomFilterColumns:                     mergeUniqueStrings(nil, t.GetBloomFilterColumns()),
+			DistributedByColumn:                    t.GetDistributedByColumn(),
+			DistributedByColumns:                   mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetDistributedByColumns())),
+			DuplicateKeyColumns:                    mergeUniqueStrings(nil, t.GetDuplicateKeyColumns()),
+			FileCacheTTLSeconds:                    t.GetFileCacheTtlSeconds(),
+			StorageVaultName:                       t.GetStorageVaultName(),
+			IcebergCatalog:                         t.GetIcebergCatalog(),
+			EmbeddingDimension:                     t.GetEmbeddingDimension(),
+			WriterService:                          strings.TrimSpace(t.GetWriterService()),
+			ReaderServices:                         mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetReaderServices())),
+			PrimaryKeyFields:                       mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetPrimaryKeyFields())),
+			Indexes:                                indexes,
+			Checks:                                 checks,
+			IsSingleton:                            t.GetIsSingleton(),
+			ForeignKeys:                            fks,
+			SingletonCheckName:                     strings.TrimSpace(t.GetSingletonCheckName()),
+			SingletonCheckExpr:                     strings.TrimSpace(t.GetSingletonCheckExpr()),
+			DatabaseName:                           strings.TrimSpace(t.GetDatabaseName()),
+			Buckets:                                t.GetBuckets(),
+			DynamicPartitionTimeUnit:               strings.TrimSpace(t.GetDynamicPartitionTimeUnit()),
+			DynamicPartitionStart:                  t.GetDynamicPartitionStart(),
+			DynamicPartitionEnd:                    t.GetDynamicPartitionEnd(),
+			DynamicPartitionPrefix:                 strings.TrimSpace(t.GetDynamicPartitionPrefix()),
+			AutoPartitionTimeUnit:                  strings.TrimSpace(t.GetAutoPartitionTimeUnit()),
+			GroupCommitIntervalMs:                  t.GetGroupCommitIntervalMs(),
+			CompactionPolicy:                       strings.TrimSpace(t.GetCompactionPolicy()),
+			LightSchemaChange:                      cloneBoolPtr(t.LightSchemaChange),
+			StoreRowColumn:                         t.GetStoreRowColumn(),
+			RowStoreColumns:                        mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetRowStoreColumns())),
+			ClusterKey:                             mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetClusterKey())),
+			BucketTier:                             strings.TrimSpace(t.GetBucketTier()),
+			DynamicPartitionCreateHistoryPartition: cloneBoolPtr(t.DynamicPartitionCreateHistoryPartition),
+			DynamicPartitionHistoryPartitionNum:    t.GetDynamicPartitionHistoryPartitionNum(),
+			DisableGroupCommit:                     t.GetDisableGroupCommit(),
+			AnnQuantizer:                           strings.TrimSpace(t.GetAnnQuantizer()),
+			Domain:                                 strings.TrimSpace(t.GetDomain()),
+			Tags:                                   mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetTags())),
+			SemanticRelations:                      mergeUniqueStrings(nil, trimNonEmptyStrings(t.GetSemanticRelations())),
 		}
 		if !out.isEmpty() {
 			typedOut = out
@@ -1851,7 +1921,7 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 23: // repeated ForeignKeyDef foreign_keys = 23 (TableOptions 1307)
+		case 23: // repeated ForeignKeyDef foreign_keys = 23 (1307) OR bool store_row_column = 23 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					if fk := parseForeignKeyDefBytes(v); len(fk.Columns) > 0 && fk.RefTable != "" {
@@ -1860,19 +1930,41 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.StoreRowColumn = v != 0
+					b = b[m:]
+					continue
+				}
 			}
-		case 24: // optional string singleton_check_name = 24 (TableOptions 1307)
+		case 24: // optional string singleton_check_name = 24 (1307) OR repeated string row_store_columns = 24 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.SingletonCheckName = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.RowStoreColumns = mergeUniqueStrings(dst.RowStoreColumns, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 25: // optional string singleton_check_expr = 25 (TableOptions 1307)
+		case 25: // optional string singleton_check_expr = 25 (1307) OR repeated string cluster_key = 25 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.SingletonCheckExpr = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.ClusterKey = mergeUniqueStrings(dst.ClusterKey, []string{s})
+					}
 					b = b[m:]
 					continue
 				}
@@ -1893,10 +1985,16 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 26: // string database_name = 26 (TableOptions 1307)
+		case 26: // string database_name = 26 (1307) OR string bucket_tier = 26 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.DatabaseName = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.BucketTier = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}
@@ -2044,7 +2142,7 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					continue
 				}
 			}
-		case 37: // int32 group_commit_interval_ms = 37 (TableOptions 1307)
+		case 37: // int32 group_commit_interval_ms = 37 (1307) OR optional bool dynamic_partition_create_history_partition = 37 (50201)
 			if includeVaultAndCatalog && typ == protowire.VarintType {
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
 					if val, ok := decodeVarintInt32(v); ok {
@@ -2053,20 +2151,118 @@ func parseTableMetaBytesWithVault(b []byte, dst *DorisTableMetaIR, includeVaultA
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					val := v != 0
+					dst.DynamicPartitionCreateHistoryPartition = &val
+					b = b[m:]
+					continue
+				}
 			}
-		case 38: // string compaction_policy = 38 (TableOptions 1307)
+		case 38: // string compaction_policy = 38 (1307) OR int32 dynamic_partition_history_partition_num = 38 (50201)
 			if includeVaultAndCatalog && typ == protowire.BytesType {
 				if v, m := protowire.ConsumeBytes(b); m >= 0 {
 					dst.CompactionPolicy = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionHistoryPartitionNum = val
+					}
+					b = b[m:]
+					continue
+				}
 			}
-		case 39: // optional bool light_schema_change = 39 (TableOptions 1307)
+		case 39: // optional bool light_schema_change = 39 (1307) OR bool disable_group_commit = 39 (50201)
 			if includeVaultAndCatalog && typ == protowire.VarintType {
 				if v, m := protowire.ConsumeVarint(b); m >= 0 {
 					val := v != 0
 					dst.LightSchemaChange = &val
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.DisableGroupCommit = v != 0
+					b = b[m:]
+					continue
+				}
+			}
+		case 40: // bool store_row_column = 40 (1307) OR string ann_quantizer = 40 (50201)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.StoreRowColumn = v != 0
+					b = b[m:]
+					continue
+				}
+			} else if !includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.AnnQuantizer = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 41: // repeated string row_store_columns = 41 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.RowStoreColumns = mergeUniqueStrings(dst.RowStoreColumns, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 42: // repeated string cluster_key = 42 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					if s := strings.TrimSpace(string(v)); s != "" {
+						dst.ClusterKey = mergeUniqueStrings(dst.ClusterKey, []string{s})
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 43: // string bucket_tier = 43 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.BucketTier = strings.TrimSpace(string(v))
+					b = b[m:]
+					continue
+				}
+			}
+		case 44: // optional bool dynamic_partition_create_history_partition = 44 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					val := v != 0
+					dst.DynamicPartitionCreateHistoryPartition = &val
+					b = b[m:]
+					continue
+				}
+			}
+		case 45: // int32 dynamic_partition_history_partition_num = 45 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					if val, ok := decodeVarintInt32(v); ok {
+						dst.DynamicPartitionHistoryPartitionNum = val
+					}
+					b = b[m:]
+					continue
+				}
+			}
+		case 46: // bool disable_group_commit = 46 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.VarintType {
+				if v, m := protowire.ConsumeVarint(b); m >= 0 {
+					dst.DisableGroupCommit = v != 0
+					b = b[m:]
+					continue
+				}
+			}
+		case 47: // string ann_quantizer = 47 (TableOptions 1307)
+			if includeVaultAndCatalog && typ == protowire.BytesType {
+				if v, m := protowire.ConsumeBytes(b); m >= 0 {
+					dst.AnnQuantizer = strings.TrimSpace(string(v))
 					b = b[m:]
 					continue
 				}

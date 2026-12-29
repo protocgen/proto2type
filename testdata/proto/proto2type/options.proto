@@ -91,12 +91,28 @@ message TableOptions {
   // Emits: AUTO PARTITION BY RANGE (date_trunc(`<col>`, '<lower_unit>')) ()
   // Mutually exclusive with dynamic_partition_time_unit.
   string auto_partition_time_unit = 36;
-  // Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "200").
+  // Explicit group_commit_interval_ms property (> 0 emits for any scope, overriding TENANT default "2000").
   int32 group_commit_interval_ms = 37;
   // Doris compaction policy ("time_series" for DUPLICATE KEY only, or "size_based").
   string compaction_policy = 38;
   // Optional Doris light_schema_change table property.
   optional bool light_schema_change = 39;
+  // Enable Doris hybrid row+column storage for SHORT-CIRCUIT point lookups (Doris-only; forbidden on AGGREGATE KEY).
+  bool store_row_column = 40;
+  // Restrict row-store persistence to a column subset when store_row_column is true.
+  repeated string row_store_columns = 41;
+  // Doris 4.2 CLUSTER BY sort-key columns on UNIQUE KEY MoW tables (Doris-only).
+  repeated string cluster_key = 42;
+  // Tenant bucket tier placeholder ("TENANT_BUCKETS", "TENANT_SMALL_BUCKETS", "TENANT_CONFIG_BUCKETS").
+  string bucket_tier = 43;
+  // Explicit dynamic_partition.create_history_partition property (recommended true whenever history_partition_num > 0).
+  optional bool dynamic_partition_create_history_partition = 44;
+  // Explicit dynamic_partition.history_partition_num count (> 0).
+  int32 dynamic_partition_history_partition_num = 45;
+  // Omit group_commit_interval_ms property even for TENANT scope (e.g., deterministic Stream Load tables).
+  bool disable_group_commit = 46;
+  // Doris 4.2 ANN vector index quantizer (e.g., "flat", "sq8", "sq4", "pq").
+  string ann_quantizer = 47;
 }
 
 // IndexDef defines a single or composite relational index on a table.

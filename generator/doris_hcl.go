@@ -279,7 +279,7 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		case "GLOBAL_PLATFORM":
 			bucketsExpr = `"auto"`
 		default:
-			bucketsExpr = `"${TENANT_BUCKETS}"`
+			bucketsExpr = fmt.Sprintf("%q", tenantBucketPlaceholder(t.BucketTier))
 		}
 	}
 
@@ -340,6 +340,9 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 		fmt.Fprintf(&b, "    merge_on_write = %t\n", mow)
 		if seqCol != "" {
 			fmt.Fprintf(&b, "    sequence_col = column.%s\n", seqCol)
+		}
+		if len(t.ClusterKey) > 0 {
+			fmt.Fprintf(&b, "    cluster_key = %s\n", formatAtlasHCLColRefList(dedupDorisColumnList(t.ClusterKey)))
 		}
 		b.WriteString("  }\n")
 	} else {
@@ -440,6 +443,9 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 					b.WriteString("      index_type = \"hnsw\"\n")
 					b.WriteString("      metric_type = \"l2_distance\"\n")
 					fmt.Fprintf(&b, "      dim = \"%d\"\n", embDim)
+					if q := strings.ToLower(strings.TrimSpace(t.AnnQuantizer)); q != "" {
+						fmt.Fprintf(&b, "      quantizer = %q\n", q)
+					}
 					b.WriteString("    }\n")
 					b.WriteString("  }\n")
 				}
@@ -489,13 +495,19 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 	}
 	if t.FileCacheTTLSeconds > 0 {
 		fmt.Fprintf(&b, "    file_cache_ttl_seconds = \"%d\"\n", t.FileCacheTTLSeconds)
-	} else if t.DatabaseScope == "GLOBAL_TERMINOLOGY" {
-		b.WriteString("    file_cache_ttl_seconds = \"604800\"\n")
 	}
-	if t.GroupCommitIntervalMs > 0 {
-		fmt.Fprintf(&b, "    group_commit_interval_ms = \"%d\"\n", t.GroupCommitIntervalMs)
-	} else if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
-		b.WriteString("    group_commit_interval_ms = \"200\"\n")
+	if !t.DisableGroupCommit {
+		if t.GroupCommitIntervalMs > 0 {
+			fmt.Fprintf(&b, "    group_commit_interval_ms = \"%d\"\n", t.GroupCommitIntervalMs)
+		} else if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
+			b.WriteString("    group_commit_interval_ms = \"2000\"\n")
+		}
+	}
+	if t.StoreRowColumn {
+		b.WriteString("    store_row_column = \"true\"\n")
+		if rsCols := dedupDorisColumnList(t.RowStoreColumns); len(rsCols) > 0 {
+			fmt.Fprintf(&b, "    row_store_columns = %q\n", strings.Join(rsCols, ","))
+		}
 	}
 	if cp := strings.ToLower(strings.TrimSpace(t.CompactionPolicy)); cp != "" {
 		fmt.Fprintf(&b, "    compaction_policy = %q\n", cp)
@@ -515,7 +527,7 @@ func (t DorisTableDescriptor) BuildDorisAtlasHCL(tenantSlug string, buckets int)
 	return b.String()
 }
 
-func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDescriptor, bucketsExpr string) {
+func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDescriptor, _ string) {
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
 	if dynUnit == "" {
 		return
@@ -535,9 +547,11 @@ func appendDorisHCLDynamicPartitionProperties(b *strings.Builder, t DorisTableDe
 	}
 	fmt.Fprintf(b, "    \"dynamic_partition.end\" = \"%d\"\n", t.DynamicPartitionEnd)
 	fmt.Fprintf(b, "    \"dynamic_partition.prefix\" = %q\n", dynPrefix)
-	trimmedBuckets := unquoteHCLString(bucketsExpr)
-	if trimmedBuckets != "" && !strings.EqualFold(trimmedBuckets, "auto") {
-		fmt.Fprintf(b, "    \"dynamic_partition.buckets\" = %q\n", trimmedBuckets)
+	if t.DynamicPartitionCreateHistoryPartition != nil {
+		fmt.Fprintf(b, "    \"dynamic_partition.create_history_partition\" = \"%t\"\n", *t.DynamicPartitionCreateHistoryPartition)
+	}
+	if t.DynamicPartitionHistoryPartitionNum > 0 {
+		fmt.Fprintf(b, "    \"dynamic_partition.history_partition_num\" = \"%d\"\n", t.DynamicPartitionHistoryPartitionNum)
 	}
 }
 
@@ -660,7 +674,7 @@ func (t DorisTableDescriptor) BuildStarRocksAtlasHCL(tenantSlug string, buckets 
 		case "GLOBAL_PLATFORM":
 			bucketsExpr = `"auto"`
 		default:
-			bucketsExpr = `"${TENANT_BUCKETS}"`
+			bucketsExpr = fmt.Sprintf("%q", tenantBucketPlaceholder(t.BucketTier))
 		}
 	}
 
@@ -1498,6 +1512,13 @@ func applyDorisAtlasSubBlock(
 			desc.SequenceCol = seqCol
 			desc.SequenceColumn = seqCol
 		}
+		if ckRaw, hasCK := kv["cluster_key"]; hasCK {
+			ckCols, ckErr := parseHCLColumnRefList(ckRaw)
+			if ckErr != nil {
+				return fmt.Errorf("%s cluster_key: %w", header, ckErr)
+			}
+			desc.ClusterKey = ckCols
+		}
 		return nil
 
 	case header == "duplicate_key" || header == "aggregate_key":
@@ -1556,6 +1577,13 @@ func applyDorisAtlasSubBlock(
 			desc.SequenceCol = seqCol
 			desc.SequenceColumn = seqCol
 		}
+		if ckRaw, hasCK := kv["cluster_key"]; hasCK {
+			ckCols, ckErr := parseHCLColumnRefList(ckRaw)
+			if ckErr != nil {
+				return fmt.Errorf("key %q cluster_key: %w", keyType, ckErr)
+			}
+			desc.ClusterKey = ckCols
+		}
 		return nil
 
 	case header == "distributed_by_hash":
@@ -1583,6 +1611,15 @@ func applyDorisAtlasSubBlock(
 			} else if bVal == "${TENANT_BUCKETS}" {
 				desc.AutoBuckets = false
 				desc.Buckets = 0
+				desc.BucketTier = ""
+			} else if bVal == "${TENANT_SMALL_BUCKETS}" {
+				desc.AutoBuckets = false
+				desc.Buckets = 0
+				desc.BucketTier = "TENANT_SMALL_BUCKETS"
+			} else if bVal == "${TENANT_CONFIG_BUCKETS}" {
+				desc.AutoBuckets = false
+				desc.Buckets = 0
+				desc.BucketTier = "TENANT_CONFIG_BUCKETS"
 			} else {
 				n, nErr := strconv.Atoi(bVal)
 				if nErr != nil || n <= 0 {
@@ -1668,6 +1705,13 @@ func applyDorisAtlasSubBlock(
 					desc.EmbeddingDimension = int32(dim64)
 				}
 			}
+			if qStr, hasQ := idxDesc.Properties["quantizer"]; hasQ {
+				q := strings.ToLower(strings.TrimSpace(qStr))
+				if !isValidAnnQuantizer(q) {
+					return fmt.Errorf("index %q: invalid quantizer %q", idxName, qStr)
+				}
+				desc.AnnQuantizer = q
+			}
 		}
 		return nil
 
@@ -1723,6 +1767,32 @@ func applyDorisAtlasSubBlock(
 				}
 			case "dynamic_partition.prefix":
 				desc.DynamicPartitionPrefix = strings.TrimSpace(v)
+			case "dynamic_partition.create_history_partition":
+				chp, bErr := strconv.ParseBool(strings.ToLower(strings.TrimSpace(v)))
+				if bErr != nil {
+					return fmt.Errorf("properties: invalid dynamic_partition.create_history_partition %q", v)
+				}
+				desc.DynamicPartitionCreateHistoryPartition = &chp
+			case "dynamic_partition.history_partition_num":
+				hpn64, hErr := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
+				if hErr != nil || hpn64 <= 0 || hpn64 > math.MaxInt32 {
+					return fmt.Errorf("properties: invalid dynamic_partition.history_partition_num %q", v)
+				}
+				desc.DynamicPartitionHistoryPartitionNum = int32(hpn64)
+			case "store_row_column":
+				src, bErr := strconv.ParseBool(strings.ToLower(strings.TrimSpace(v)))
+				if bErr != nil {
+					return fmt.Errorf("properties: invalid store_row_column %q", v)
+				}
+				desc.StoreRowColumn = src
+			case "row_store_columns":
+				var rsc []string
+				for _, part := range strings.Split(v, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						rsc = append(rsc, trimmed)
+					}
+				}
+				desc.RowStoreColumns = dedupDorisColumnList(rsc)
 			case "group_commit_interval_ms":
 				ms64, mErr := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
 				if mErr != nil || ms64 <= 0 || ms64 > math.MaxInt32 {
@@ -2214,7 +2284,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tcase \"GLOBAL_PLATFORM\":")
 	g.P("\t\t\tbucketsExpr = `\"auto\"`")
 	g.P("\t\tdefault:")
-	g.P("\t\t\tbucketsExpr = `\"${TENANT_BUCKETS}\"`")
+	g.P("\t\t\tbucketsExpr = ", fmtSprintf, "(\"%q\", tenantDorisBucketPlaceholder(t.BucketTier))")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
@@ -2269,6 +2339,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tb.WriteString(\"    merge_on_write = true\\n\")")
 	g.P("\t\tif seqCol != \"\" {")
 	g.P("\t\t\tb.WriteString(", fmtSprintf, "(\"    sequence_col = column.%s\\n\", seqCol))")
+	g.P("\t\t}")
+	g.P("\t\tif len(t.ClusterKey) > 0 {")
+	g.P("\t\t\tb.WriteString(", fmtSprintf, "(\"    cluster_key = %s\\n\", formatAtlasHCLColRefList(dedupDorisColumnList(t.ClusterKey))))")
 	g.P("\t\t}")
 	g.P("\t\tb.WriteString(\"  }\\n\")")
 	g.P("\t} else {")
@@ -2366,6 +2439,9 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t\tb.WriteString(\"      index_type = \\\"hnsw\\\"\\n\")")
 	g.P("\t\t\t\t\tb.WriteString(\"      metric_type = \\\"l2_distance\\\"\\n\")")
 	g.P("\t\t\t\t\tb.WriteString(", fmtSprintf, "(\"      dim = \\\"%d\\\"\\n\", embDim))")
+	g.P("\t\t\t\t\tif q := ", stringsToLower, "(", stringsTrimSpace, "(t.AnnQuantizer)); q != \"\" {")
+	g.P("\t\t\t\t\t\tb.WriteString(", fmtSprintf, "(\"      quantizer = %q\\n\", q))")
+	g.P("\t\t\t\t\t}")
 	g.P("\t\t\t\t\tb.WriteString(\"    }\\n\")")
 	g.P("\t\t\t\t\tb.WriteString(\"  }\\n\")")
 	g.P("\t\t\t\t}")
@@ -2414,13 +2490,19 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tif t.FileCacheTTLSeconds > 0 {")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    file_cache_ttl_seconds = \\\"%d\\\"\\n\", t.FileCacheTTLSeconds))")
-	g.P("\t} else if t.DatabaseScope == \"GLOBAL_TERMINOLOGY\" {")
-	g.P("\t\tb.WriteString(\"    file_cache_ttl_seconds = \\\"604800\\\"\\n\")")
 	g.P("\t}")
-	g.P("\tif t.GroupCommitIntervalMs > 0 {")
-	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    group_commit_interval_ms = \\\"%d\\\"\\n\", t.GroupCommitIntervalMs))")
-	g.P("\t} else if t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
-	g.P("\t\tb.WriteString(\"    group_commit_interval_ms = \\\"200\\\"\\n\")")
+	g.P("\tif !t.DisableGroupCommit {")
+	g.P("\t\tif t.GroupCommitIntervalMs > 0 {")
+	g.P("\t\t\tb.WriteString(", fmtSprintf, "(\"    group_commit_interval_ms = \\\"%d\\\"\\n\", t.GroupCommitIntervalMs))")
+	g.P("\t\t} else if t.DatabaseScope == \"TENANT\" || t.DatabaseScope == \"\" {")
+	g.P("\t\t\tb.WriteString(\"    group_commit_interval_ms = \\\"2000\\\"\\n\")")
+	g.P("\t\t}")
+	g.P("\t}")
+	g.P("\tif t.StoreRowColumn {")
+	g.P("\t\tb.WriteString(\"    store_row_column = \\\"true\\\"\\n\")")
+	g.P("\t\tif rsCols := dedupDorisColumnList(t.RowStoreColumns); len(rsCols) > 0 {")
+	g.P("\t\t\tb.WriteString(", fmtSprintf, "(\"    row_store_columns = %q\\n\", ", stringsJoin, "(rsCols, \",\")))")
+	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tif cp := ", stringsToLower, "(", stringsTrimSpace, "(t.CompactionPolicy)); cp != \"\" {")
 	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    compaction_policy = %q\\n\", cp))")
@@ -2440,7 +2522,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\treturn b.String()")
 	g.P("}")
 	g.P()
-	g.P("func appendDorisHCLDynamicPartitionProperties(b *", stringsBuilder, ", t DorisTableDescriptor, bucketsExpr string) {")
+	g.P("func appendDorisHCLDynamicPartitionProperties(b *", stringsBuilder, ", t DorisTableDescriptor, _ string) {")
 	g.P("\tdynUnit := ", stringsToUpper, "(", stringsTrimSpace, "(t.DynamicPartitionTimeUnit))")
 	g.P("\tif dynUnit == \"\" {")
 	g.P("\t\treturn")
@@ -2460,9 +2542,11 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t}")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.end\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionEnd))")
 	g.P("\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.prefix\\\" = %q\\n\", dynPrefix))")
-	g.P("\ttrimmedBuckets := unquoteHCLString(bucketsExpr)")
-	g.P("\tif trimmedBuckets != \"\" && !", stringsEqualFold, "(trimmedBuckets, \"auto\") {")
-	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.buckets\\\" = %q\\n\", trimmedBuckets))")
+	g.P("\tif t.DynamicPartitionCreateHistoryPartition != nil {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.create_history_partition\\\" = \\\"%t\\\"\\n\", *t.DynamicPartitionCreateHistoryPartition))")
+	g.P("\t}")
+	g.P("\tif t.DynamicPartitionHistoryPartitionNum > 0 {")
+	g.P("\t\tb.WriteString(", fmtSprintf, "(\"    \\\"dynamic_partition.history_partition_num\\\" = \\\"%d\\\"\\n\", t.DynamicPartitionHistoryPartitionNum))")
 	g.P("\t}")
 	g.P("}")
 	g.P()
@@ -2574,7 +2658,7 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\tcase \"GLOBAL_PLATFORM\":")
 	g.P("\t\t\tbucketsExpr = `\"auto\"`")
 	g.P("\t\tdefault:")
-	g.P("\t\t\tbucketsExpr = `\"${TENANT_BUCKETS}\"`")
+	g.P("\t\t\tbucketsExpr = ", fmtSprintf, "(\"%q\", tenantDorisBucketPlaceholder(t.BucketTier))")
 	g.P("\t\t}")
 	g.P("\t}")
 	g.P("\tpartCols := effectiveDorisPhysicalPartitionCols(t)")
@@ -3399,6 +3483,13 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\tdesc.SequenceCol = seqCol")
 	g.P("\t\t\tdesc.SequenceColumn = seqCol")
 	g.P("\t\t}")
+	g.P("\t\tif ckRaw, hasCK := kv[\"cluster_key\"]; hasCK {")
+	g.P("\t\t\tckCols, ckErr := parseHCLColumnRefList(ckRaw)")
+	g.P("\t\t\tif ckErr != nil {")
+	g.P("\t\t\t\treturn ", fmtErrorf, "(\"%s cluster_key: %w\", header, ckErr)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tdesc.ClusterKey = ckCols")
+	g.P("\t\t}")
 	g.P("\t\treturn nil")
 	g.P("\tcase header == \"duplicate_key\" || header == \"aggregate_key\":")
 	g.P("\t\tkv, err := parseHCLKeyValueAssignments(blockBody)")
@@ -3455,6 +3546,13 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\tdesc.SequenceCol = seqCol")
 	g.P("\t\t\tdesc.SequenceColumn = seqCol")
 	g.P("\t\t}")
+	g.P("\t\tif ckRaw, hasCK := kv[\"cluster_key\"]; hasCK {")
+	g.P("\t\t\tckCols, ckErr := parseHCLColumnRefList(ckRaw)")
+	g.P("\t\t\tif ckErr != nil {")
+	g.P("\t\t\t\treturn ", fmtErrorf, "(\"key %q cluster_key: %w\", keyType, ckErr)")
+	g.P("\t\t\t}")
+	g.P("\t\t\tdesc.ClusterKey = ckCols")
+	g.P("\t\t}")
 	g.P("\t\treturn nil")
 	g.P("\tcase header == \"distributed_by_hash\":")
 	g.P("\t\tkv, err := parseHCLKeyValueAssignments(blockBody)")
@@ -3481,6 +3579,15 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t} else if bVal == \"${TENANT_BUCKETS}\" {")
 	g.P("\t\t\t\tdesc.AutoBuckets = false")
 	g.P("\t\t\t\tdesc.Buckets = 0")
+	g.P("\t\t\t\tdesc.BucketTier = \"\"")
+	g.P("\t\t\t} else if bVal == \"${TENANT_SMALL_BUCKETS}\" {")
+	g.P("\t\t\t\tdesc.AutoBuckets = false")
+	g.P("\t\t\t\tdesc.Buckets = 0")
+	g.P("\t\t\t\tdesc.BucketTier = \"TENANT_SMALL_BUCKETS\"")
+	g.P("\t\t\t} else if bVal == \"${TENANT_CONFIG_BUCKETS}\" {")
+	g.P("\t\t\t\tdesc.AutoBuckets = false")
+	g.P("\t\t\t\tdesc.Buckets = 0")
+	g.P("\t\t\t\tdesc.BucketTier = \"TENANT_CONFIG_BUCKETS\"")
 	g.P("\t\t\t} else {")
 	g.P("\t\t\t\tn, nErr := ", strconvAtoi, "(bVal)")
 	g.P("\t\t\t\tif nErr != nil || n <= 0 {")
@@ -3564,6 +3671,13 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t\tdesc.EmbeddingDimension = int32(dim64)")
 	g.P("\t\t\t\t}")
 	g.P("\t\t\t}")
+	g.P("\t\t\tif qStr, hasQ := idxDesc.Properties[\"quantizer\"]; hasQ {")
+	g.P("\t\t\t\tq := ", stringsToLower, "(", stringsTrimSpace, "(qStr))")
+	g.P("\t\t\t\tif !isValidDorisAnnQuantizer(q) {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"index %q: invalid quantizer %q\", idxName, qStr)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tdesc.AnnQuantizer = q")
+	g.P("\t\t\t}")
 	g.P("\t\t}")
 	g.P("\t\treturn nil")
 	g.P("\tcase header == \"properties\":")
@@ -3623,6 +3737,32 @@ func emitDorisAtlasHCLRuntimeHelpers(g *protogen.GeneratedFile) {
 	g.P("\t\t\t\t}")
 	g.P("\t\t\tcase \"dynamic_partition.prefix\":")
 	g.P("\t\t\t\tdesc.DynamicPartitionPrefix = ", stringsTrimSpace, "(v)")
+	g.P("\t\t\tcase \"dynamic_partition.create_history_partition\":")
+	g.P("\t\t\t\tchp, bErr := ", strconvParseBool, "(", stringsToLower, "(", stringsTrimSpace, "(v)))")
+	g.P("\t\t\t\tif bErr != nil {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"properties: invalid dynamic_partition.create_history_partition %q\", v)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tdesc.DynamicPartitionCreateHistoryPartition = &chp")
+	g.P("\t\t\tcase \"dynamic_partition.history_partition_num\":")
+	g.P("\t\t\t\thpn64, hErr := ", strconvParseInt, "(", stringsTrimSpace, "(v), 10, 32)")
+	g.P("\t\t\t\tif hErr != nil || hpn64 <= 0 || hpn64 > ", mathMaxInt32, " {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"properties: invalid dynamic_partition.history_partition_num %q\", v)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tdesc.DynamicPartitionHistoryPartitionNum = int32(hpn64)")
+	g.P("\t\t\tcase \"store_row_column\":")
+	g.P("\t\t\t\tsrc, bErr := ", strconvParseBool, "(", stringsToLower, "(", stringsTrimSpace, "(v)))")
+	g.P("\t\t\t\tif bErr != nil {")
+	g.P("\t\t\t\t\treturn ", fmtErrorf, "(\"properties: invalid store_row_column %q\", v)")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tdesc.StoreRowColumn = src")
+	g.P("\t\t\tcase \"row_store_columns\":")
+	g.P("\t\t\t\tvar rsc []string")
+	g.P("\t\t\t\tfor _, part := range ", stringsSplit, "(v, \",\") {")
+	g.P("\t\t\t\t\tif trimmed := ", stringsTrimSpace, "(part); trimmed != \"\" {")
+	g.P("\t\t\t\t\t\trsc = append(rsc, trimmed)")
+	g.P("\t\t\t\t\t}")
+	g.P("\t\t\t\t}")
+	g.P("\t\t\t\tdesc.RowStoreColumns = dedupDorisColumnList(rsc)")
 	g.P("\t\t\tcase \"group_commit_interval_ms\":")
 	g.P("\t\t\t\tms64, mErr := ", strconvParseInt, "(", stringsTrimSpace, "(v), 10, 32)")
 	g.P("\t\t\t\tif mErr != nil || ms64 <= 0 || ms64 > ", mathMaxInt32, " {")

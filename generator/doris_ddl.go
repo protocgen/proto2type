@@ -107,47 +107,55 @@ func (c DorisColumnDescriptor) CanonicalIcebergSpecType() string {
 // DorisTableDescriptor describes an Apache Doris and Apache Iceberg table
 // generated from a protobuf message annotated with table_meta.
 type DorisTableDescriptor struct {
-	TableName                string
-	MessageName              string
-	DatabaseScope            string
-	DatabaseName             string
-	SyncTier                 string
-	UniqueKeyColumns         []string
-	PartitionByColumns       []string
-	ColocateGroup            string
-	SequenceCol              string
-	SequenceColumn           string
-	InvertedIndexColumns     []string
-	NgramBfColumns           []string
-	BloomFilterColumns       []string
-	DistributedByColumn      string
-	DistributionColumns      []string
-	DuplicateKeyColumns      []string
-	FileCacheTTLSeconds      int32
-	EmbeddingDimension       int32
-	StorageVaultName         string
-	IcebergCatalog           string
-	IcebergPartitionSpec     string
-	WriterService            string
-	ReaderServices           []string
-	Buckets                  int
-	AutoBuckets              bool
-	DynamicPartitionDisabled bool
-	DynamicPartitionTimeUnit string
-	DynamicPartitionStart    int32
-	DynamicPartitionEnd      int32
-	DynamicPartitionPrefix   string
-	AutoPartitionTimeUnit    string
-	GroupCommitIntervalMs    int32
-	CompactionPolicy         string
-	LightSchemaChange        *bool
-	EnableMoW                bool
-	Comment                  string
-	Domain                   string
-	Tags                     []string
-	SemanticRelations        []string
-	Indexes                  []DorisIndexDescriptor
-	Columns                  []DorisColumnDescriptor
+	TableName                              string
+	MessageName                            string
+	DatabaseScope                          string
+	DatabaseName                           string
+	SyncTier                               string
+	UniqueKeyColumns                       []string
+	PartitionByColumns                     []string
+	ColocateGroup                          string
+	SequenceCol                            string
+	SequenceColumn                         string
+	InvertedIndexColumns                   []string
+	NgramBfColumns                         []string
+	BloomFilterColumns                     []string
+	DistributedByColumn                    string
+	DistributionColumns                    []string
+	DuplicateKeyColumns                    []string
+	FileCacheTTLSeconds                    int32
+	EmbeddingDimension                     int32
+	StorageVaultName                       string
+	IcebergCatalog                         string
+	IcebergPartitionSpec                   string
+	WriterService                          string
+	ReaderServices                         []string
+	Buckets                                int
+	AutoBuckets                            bool
+	DynamicPartitionDisabled               bool
+	DynamicPartitionTimeUnit               string
+	DynamicPartitionStart                  int32
+	DynamicPartitionEnd                    int32
+	DynamicPartitionPrefix                 string
+	AutoPartitionTimeUnit                  string
+	GroupCommitIntervalMs                  int32
+	CompactionPolicy                       string
+	LightSchemaChange                      *bool
+	StoreRowColumn                         bool
+	RowStoreColumns                        []string
+	ClusterKey                             []string
+	BucketTier                             string
+	DynamicPartitionCreateHistoryPartition *bool
+	DynamicPartitionHistoryPartitionNum    int32
+	DisableGroupCommit                     bool
+	AnnQuantizer                           string
+	EnableMoW                              bool
+	Comment                                string
+	Domain                                 string
+	Tags                                   []string
+	SemanticRelations                      []string
+	Indexes                                []DorisIndexDescriptor
+	Columns                                []DorisColumnDescriptor
 }
 
 func isDorisArrayStructType(t string) bool {
@@ -639,6 +647,46 @@ func validateDescriptorIdentifiers(t DorisTableDescriptor) bool {
 	if t.GroupCommitIntervalMs < 0 {
 		return false
 	}
+	if t.DisableGroupCommit && t.GroupCommitIntervalMs > 0 {
+		return false
+	}
+	if t.DynamicPartitionHistoryPartitionNum < 0 {
+		return false
+	}
+	if !isValidBucketTier(t.BucketTier) {
+		return false
+	}
+	if !isValidAnnQuantizer(t.AnnQuantizer) {
+		return false
+	}
+	if t.DynamicPartitionHistoryPartitionNum > 0 && (t.DynamicPartitionCreateHistoryPartition == nil || !*t.DynamicPartitionCreateHistoryPartition) {
+		return false
+	}
+	if len(t.RowStoreColumns) > 0 && !t.StoreRowColumn {
+		return false
+	}
+	if len(t.ClusterKey) > 0 && len(t.UniqueKeyColumns) == 0 {
+		hasUK := false
+		for _, c := range t.Columns {
+			if c.IsUniqueKey {
+				hasUK = true
+				break
+			}
+		}
+		if !hasUK {
+			return false
+		}
+	}
+	for _, rc := range t.RowStoreColumns {
+		if !isValidSQLIdentifier(rc) {
+			return false
+		}
+	}
+	for _, ck := range t.ClusterKey {
+		if !isValidSQLIdentifier(ck) {
+			return false
+		}
+	}
 	if !isValidCompactionPolicy(t.CompactionPolicy) {
 		return false
 	}
@@ -970,7 +1018,7 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	if !ok {
 		return ""
 	}
-	bucketStr := "${TENANT_BUCKETS}"
+	bucketStr := tenantBucketPlaceholder(t.BucketTier)
 	if buckets > 0 {
 		bucketStr = strconv.Itoa(buckets)
 	} else if t.Buckets > 0 {
@@ -1065,9 +1113,13 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	}
 	if len(uks) == 0 {
 		if embDim, ok := resolveDorisEmbeddingDimension(t); ok {
+			annProps := fmt.Sprintf(`"index_type" = "hnsw", "metric_type" = "l2_distance", "dim" = "%d"`, embDim)
+			if q := strings.ToLower(strings.TrimSpace(t.AnnQuantizer)); q != "" {
+				annProps += fmt.Sprintf(`, "quantizer" = %q`, q)
+			}
 			for _, c := range orderedCols {
 				if c.ColumnName == "embedding" && !c.Nullable && colTypes[c.ColumnName] == "ARRAY<FLOAT>" {
-					bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_%s_hnsw (%s) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "l2_distance", "dim" = "%d")`, c.ColumnName, formatDorisDDLColumnIdent(c.ColumnName), embDim))
+					bodyLines = append(bodyLines, fmt.Sprintf(`    INDEX idx_%s_hnsw (%s) USING ANN PROPERTIES (%s)`, c.ColumnName, formatDorisDDLColumnIdent(c.ColumnName), annProps))
 				}
 			}
 		}
@@ -1107,6 +1159,11 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 		b.WriteString("UNIQUE KEY(")
 		b.WriteString(formatDorisDDLColumnIdentList(uks))
 		b.WriteString(")\n")
+		if len(t.ClusterKey) > 0 {
+			b.WriteString("CLUSTER BY(")
+			b.WriteString(formatDorisDDLColumnIdentList(dedupDorisColumnList(t.ClusterKey)))
+			b.WriteString(")\n")
+		}
 		if len(distCols) == 0 {
 			if len(uks) > 1 && uks[0] == "tenant_id" {
 				distCols = []string{uks[1]}
@@ -1192,13 +1249,19 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	}
 	if t.FileCacheTTLSeconds > 0 {
 		props = append(props, fmt.Sprintf(`    "file_cache_ttl_seconds" = "%d"`, t.FileCacheTTLSeconds))
-	} else if t.DatabaseScope == "GLOBAL_TERMINOLOGY" {
-		props = append(props, `    "file_cache_ttl_seconds" = "604800"`)
 	}
-	if t.GroupCommitIntervalMs > 0 {
-		props = append(props, fmt.Sprintf(`    "group_commit_interval_ms" = "%d"`, t.GroupCommitIntervalMs))
-	} else if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
-		props = append(props, `    "group_commit_interval_ms" = "200"`)
+	if !t.DisableGroupCommit {
+		if t.GroupCommitIntervalMs > 0 {
+			props = append(props, fmt.Sprintf(`    "group_commit_interval_ms" = "%d"`, t.GroupCommitIntervalMs))
+		} else if t.DatabaseScope == "TENANT" || t.DatabaseScope == "" {
+			props = append(props, `    "group_commit_interval_ms" = "2000"`)
+		}
+	}
+	if t.StoreRowColumn {
+		props = append(props, `    "store_row_column" = "true"`)
+		if rsCols := dedupDorisColumnList(t.RowStoreColumns); len(rsCols) > 0 {
+			props = append(props, fmt.Sprintf(`    "row_store_columns" = %q`, strings.Join(rsCols, ",")))
+		}
 	}
 	if cp := strings.ToLower(strings.TrimSpace(t.CompactionPolicy)); cp != "" {
 		props = append(props, fmt.Sprintf(`    "compaction_policy" = %q`, cp))
@@ -1217,9 +1280,22 @@ func (t DorisTableDescriptor) BuildDorisCreateTableSQL(tenantSlug string, bucket
 	return b.String()
 }
 
+// tenantBucketPlaceholder maps a BucketTier name to its Doris/HCL template variable.
+func tenantBucketPlaceholder(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "TENANT_SMALL_BUCKETS":
+		return "${TENANT_SMALL_BUCKETS}"
+	case "TENANT_CONFIG_BUCKETS":
+		return "${TENANT_CONFIG_BUCKETS}"
+	default:
+		return "${TENANT_BUCKETS}"
+	}
+}
+
 // appendDorisDynamicPartitionProperties appends dynamic_partition.* table properties
 // when t.DynamicPartitionTimeUnit is non-empty.
-func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescriptor, bucketStr string) []string {
+// dynamic_partition.buckets is intentionally omitted so Doris 4.2 inherits BUCKETS.
+func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescriptor, _ string) []string {
 	dynUnit := strings.ToUpper(strings.TrimSpace(t.DynamicPartitionTimeUnit))
 	if dynUnit == "" {
 		return props
@@ -1243,8 +1319,11 @@ func appendDorisDynamicPartitionProperties(props []string, t DorisTableDescripto
 		fmt.Sprintf(`    "dynamic_partition.end" = "%d"`, t.DynamicPartitionEnd),
 		fmt.Sprintf(`    "dynamic_partition.prefix" = %q`, dynPrefix),
 	)
-	if bucketStr != "" && bucketStr != "AUTO" {
-		props = append(props, fmt.Sprintf(`    "dynamic_partition.buckets" = %q`, bucketStr))
+	if t.DynamicPartitionCreateHistoryPartition != nil {
+		props = append(props, fmt.Sprintf(`    "dynamic_partition.create_history_partition" = "%t"`, *t.DynamicPartitionCreateHistoryPartition))
+	}
+	if t.DynamicPartitionHistoryPartitionNum > 0 {
+		props = append(props, fmt.Sprintf(`    "dynamic_partition.history_partition_num" = "%d"`, t.DynamicPartitionHistoryPartitionNum))
 	}
 	return props
 }
@@ -1325,7 +1404,7 @@ func (t DorisTableDescriptor) BuildStarRocksCreateTableSQL(tenantSlug string, bu
 	if !ok {
 		return ""
 	}
-	bucketStr := "${TENANT_BUCKETS}"
+	bucketStr := tenantBucketPlaceholder(t.BucketTier)
 	if buckets > 0 {
 		bucketStr = strconv.Itoa(buckets)
 	} else if t.Buckets > 0 {
